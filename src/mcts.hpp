@@ -35,6 +35,8 @@ struct CollectCounts {
     uint32_t count_penalty = 0;     // times performance (soft skip) penalty was applied
     uint32_t depth = 0;             // plies from root to the leaf (0 for a blocked descent)
     uint32_t count_sharp = 0;       // selections the sharp boost changed
+    uint32_t count_qmm_forced = 0;      // selections a Qmm new-best force decided
+    uint32_t count_qmm_overridden = 0;  // Qmm forces cleared by a mate must-visit
 };
 
 struct CollectResults {
@@ -66,6 +68,30 @@ struct SharpBoostParams {
     float boost = 0.0f;
 };
 
+// Qmm in search. blend mixes Qmm into Q_eff as (1-blend)*Q + blend*Qmm.
+// force sends the next visit at a node to its new Qmm leader whenever the
+// leading move changes (a mate must-visit always takes priority). gate makes
+// a non-terminal child join its parent's Qmm only at kQmmGateVisits completed
+// backups instead of 1.
+struct QmmParams {
+    float blend = 0.0f;
+    bool  force = false;
+    bool  gate  = false;
+};
+
+// Per-move Qmm counters, reset by advance_root.
+struct QmmStats {
+    uint32_t root_new_bests = 0;     // root Qmm leader changes
+    int      root_last_new_best = 0; // root visits at the last one
+    uint32_t leader_flips = 0;       // most-visited root child changes
+    int      last_leader_flip = 0;   // root visits at the last one
+    uint32_t forces_set = 0;
+    uint32_t forces_fired = 0;
+    uint32_t forces_replaced = 0;    // a newer leader replaced a pending force
+    uint32_t forces_blocked = 0;     // not set: a mate must-visit was pending
+    uint32_t forces_overridden = 0;  // pending force cleared by a mate must-visit
+};
+
 // ChildDetail — used for introspection / Python bindings
 struct ChildDetail {
     std::string uci;
@@ -83,6 +109,12 @@ struct ChildDetail {
     float visit_share = 0.0f;
     int   last_visit = 0;
     int   boosted_N = 0;   // visits the sharp boost decided
+    float Qmm = 0.0f;      // minimax value (white-POV); the mean until Qmm is set
+    int   Qmm_N = 0;       // completed visits of the node supplying Qmm
+    int   qmm_new_bests = 0;  // Qmm leader changes under this child this move
+    float qmm_gap12 = 0.0f;   // STM-POV best - second Qmm candidate; NaN if < 2
+    int   qmm_depth = 0;      // plies from this child to the node supplying Qmm
+    int   forced_N = 0;       // visits a Qmm new-best force decided
 };
 
 struct PVItem {
@@ -168,7 +200,20 @@ struct MCTSNode {
     float Q_eff  = 0.0f;      // Q with contempt applied (white-POV); used in PUCT selection
     float Qema  = 0.0f;       // EMA of Q
     float Qdelta_sign = 0.0f; // sign of last few deltas
-    
+
+    // completed backups; unlike N, never counts in-flight descents
+    int n_done = 0;
+
+    // Minimax value (white-POV). Reaches selection only through QmmParams.
+    // Qmm_second is an upper bound on the runner-up (stale-high is allowed).
+    float Qmm = 0.0f;
+    float Qmm_second = 0.0f;
+    int Qmm_N = 0;                  // n_done of the node supplying Qmm
+    uint16_t Qmm_best_packed = 0;   // owner child's packed move
+    bool Qmm_is_set = false;
+    int qmm_new_bests = 0;          // leader changes; reset for root+1 each move
+    int forced_N = 0;               // visits to this node a Qmm force decided
+
 
     // visit share tracking
     int last_visit = 0;
@@ -206,6 +251,10 @@ struct MCTSNode {
         out = must_visit_packed.exchange(0, std::memory_order_acq_rel);
         return out != 0;
     }
+
+    // Qmm new-best force, a separate slot so the mate must-visit can always
+    // win. Newest leader replaces a pending one.
+    std::atomic<uint16_t> qmm_force_packed{0};
 
     // --- Priors / children ---
     // Canonical child entry: owner of optional child subtree, prior, and UCI string.
@@ -313,6 +362,11 @@ public:
     // Raw-cache misses tolerated on an inflight node before it goes back in the
     // queue for a fresh eval instead of being stranded.
     static constexpr int kMaxCacheMisses = 3;
+
+    // completed backups a node needs before it tracks its own Qmm
+    static constexpr int kQmmMinVisits = 3;
+    // completed backups a non-terminal child needs to join Qmm when gated
+    static constexpr int kQmmGateVisits = 5;
     uint64_t requeued_after_miss = 0;
 
     std::vector<MCTSNode*> pop_pending_to_inflight();
@@ -397,6 +451,14 @@ public:
     static constexpr size_t kSharpDepths = 8;
     std::array<uint32_t, kSharpDepths> sharp_by_depth() const { return sharp_by_depth_; }
 
+    void set_qmm_params(float blend, bool force, bool gate);
+    const QmmParams& qmm_params() const { return qmm_; }
+    const QmmStats& qmm_stats() const { return qmm_stats_; }
+
+    // Qmm-forced selections this move, bucketed like sharp_by_depth.
+    static constexpr size_t kForcedDepths = 8;
+    std::array<uint32_t, kForcedDepths> forced_by_depth() const { return forced_by_depth_; }
+
     void set_qema_span(float span);
     float qema_span() const;
     void set_qdelta_span(float span);
@@ -436,6 +498,14 @@ private:
 
     SharpBoostParams sharp_;
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
+
+    QmmParams qmm_;
+    QmmStats qmm_stats_;
+    std::array<uint32_t, kForcedDepths> forced_by_depth_{};
+    const MCTSNode* root_leader_ = nullptr;  // most-visited root child
+    int qmm_gate_visits() const { return qmm_.gate ? kQmmGateVisits : 1; }
+    void on_qmm_new_best(MCTSNode* n);
+    void reset_root_leader();
 
     // Automatic Dirichlet noise params (eps=0 disables)
     float dirichlet_eps_ = 0.0f;

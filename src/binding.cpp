@@ -382,7 +382,24 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("loss",           &ChildDetail::loss)
           .def_readonly("visit_share",    &ChildDetail::visit_share)
           .def_readonly("last_visit",     &ChildDetail::last_visit)
-          .def_readonly("boosted_N",      &ChildDetail::boosted_N);
+          .def_readonly("boosted_N",      &ChildDetail::boosted_N)
+          .def_readonly("Qmm",            &ChildDetail::Qmm)
+          .def_readonly("Qmm_N",          &ChildDetail::Qmm_N)
+          .def_readonly("qmm_new_bests",  &ChildDetail::qmm_new_bests)
+          .def_readonly("qmm_gap12",      &ChildDetail::qmm_gap12)
+          .def_readonly("qmm_depth",      &ChildDetail::qmm_depth)
+          .def_readonly("forced_N",       &ChildDetail::forced_N);
+
+     py::class_<QmmStats>(m, "QmmStats")
+          .def_readonly("root_new_bests",     &QmmStats::root_new_bests)
+          .def_readonly("root_last_new_best", &QmmStats::root_last_new_best)
+          .def_readonly("leader_flips",       &QmmStats::leader_flips)
+          .def_readonly("last_leader_flip",   &QmmStats::last_leader_flip)
+          .def_readonly("forces_set",         &QmmStats::forces_set)
+          .def_readonly("forces_fired",       &QmmStats::forces_fired)
+          .def_readonly("forces_replaced",    &QmmStats::forces_replaced)
+          .def_readonly("forces_blocked",     &QmmStats::forces_blocked)
+          .def_readonly("forces_overridden",  &QmmStats::forces_overridden);
      
      py::class_<PVItem>(m, "PVItem")
           .def_readonly("uci", &PVItem::uci)
@@ -515,6 +532,10 @@ PYBIND11_MODULE(_core, m) {
           .def("set_sharp_boost", &MCTSTree::set_sharp_boost,
                py::arg("window_lo"), py::arg("window_hi"), py::arg("M"), py::arg("boost"))
           .def("sharp_by_depth", &MCTSTree::sharp_by_depth)
+          .def("set_qmm_params", &MCTSTree::set_qmm_params,
+               py::arg("blend"), py::arg("force"), py::arg("gate"))
+          .def("qmm_stats", &MCTSTree::qmm_stats)
+          .def("forced_by_depth", &MCTSTree::forced_by_depth)
           .def("fpu_reduction", &MCTSTree::fpu_reduction)
           .def("set_qema_span", &MCTSTree::set_qema_span, py::arg("span"))
           .def("qema_span", &MCTSTree::qema_span)
