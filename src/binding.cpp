@@ -375,6 +375,7 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("Qema",           &ChildDetail::Qema)
           .def_readonly("Qdelta_sign",    &ChildDetail::Qdelta_sign)
           .def_readonly("prior",          &ChildDetail::prior)
+          .def_readonly("raw_prior",      &ChildDetail::raw_prior)
           .def_readonly("is_terminal",    &ChildDetail::is_terminal)
           .def_readonly("value",          &ChildDetail::value)
           .def_readonly("win",            &ChildDetail::win)
@@ -384,7 +385,6 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("last_visit",     &ChildDetail::last_visit)
           .def_readonly("boosted_N",      &ChildDetail::boosted_N)
           .def_readonly("Qmm",            &ChildDetail::Qmm)
-          .def_readonly("Qmm_N",          &ChildDetail::Qmm_N)
           .def_readonly("qmm_new_bests",  &ChildDetail::qmm_new_bests)
           .def_readonly("qmm_gap12",      &ChildDetail::qmm_gap12)
           .def_readonly("qmm_depth",      &ChildDetail::qmm_depth)
@@ -399,7 +399,12 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("forces_fired",       &QmmStats::forces_fired)
           .def_readonly("forces_replaced",    &QmmStats::forces_replaced)
           .def_readonly("forces_blocked",     &QmmStats::forces_blocked)
-          .def_readonly("forces_overridden",  &QmmStats::forces_overridden);
+          .def_readonly("forces_overridden",  &QmmStats::forces_overridden)
+          .def_readonly("stop_blocks_t1",     &QmmStats::stop_blocks_t1)
+          .def_readonly("stop_blocks_t2",     &QmmStats::stop_blocks_t2)
+          .def_readonly("first_block_sims",   &QmmStats::first_block_sims)
+          .def_readonly("first_block_leader", &QmmStats::first_block_leader)
+          .def_readonly("last_gap",           &QmmStats::last_gap);
      
      py::class_<PVItem>(m, "PVItem")
           .def_readonly("uci", &PVItem::uci)
@@ -523,6 +528,7 @@ PYBIND11_MODULE(_core, m) {
           .def("set_sim_budget", &MCTSTree::set_sim_budget, py::arg("sim_budget"))
           .def("sim_budget", &MCTSTree::sim_budget)
           .def("min_sims", &MCTSTree::min_sims)
+          .def("effective_mbs", &MCTSTree::effective_mbs, py::arg("base"))
           .def("set_uniform_eps", &MCTSTree::set_uniform_eps, py::arg("uniform_eps"))
           .def("uniform_eps", &MCTSTree::uniform_eps)
           .def("set_prior_clip_max", &MCTSTree::set_prior_clip_max, py::arg("prior_clip_max"))
@@ -533,7 +539,7 @@ PYBIND11_MODULE(_core, m) {
                py::arg("window_lo"), py::arg("window_hi"), py::arg("M"), py::arg("boost"))
           .def("sharp_by_depth", &MCTSTree::sharp_by_depth)
           .def("set_qmm_params", &MCTSTree::set_qmm_params,
-               py::arg("blend"), py::arg("force"), py::arg("gate"))
+               py::arg("force"), py::arg("gate"), py::arg("gap_block"))
           .def("qmm_stats", &MCTSTree::qmm_stats)
           .def("forced_by_depth", &MCTSTree::forced_by_depth)
           .def("fpu_reduction", &MCTSTree::fpu_reduction)

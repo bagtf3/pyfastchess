@@ -13,7 +13,8 @@
 #include <memory>
 #include <atomic>
 #include <cstdint>
-#include <mutex> 
+#include <limits>
+#include <mutex>
 #include <thread>
 #include "backend.hpp"
 #include "singleton_registry.hpp"
@@ -68,15 +69,15 @@ struct SharpBoostParams {
     float boost = 0.0f;
 };
 
-// Qmm in search. blend mixes Qmm into Q_eff as (1-blend)*Q + blend*Qmm.
-// force sends the next visit at a node to its new Qmm leader whenever the
-// leading move changes (a mate must-visit always takes priority). gate makes
-// a non-terminal child join its parent's Qmm only at kQmmGateVisits completed
-// backups instead of 1.
+// Qmm in search. force sends the next visit at a node to its new Qmm leader
+// whenever the leading move changes (a mate must-visit always takes priority).
+// gate is the completed backups a non-terminal child needs to join its
+// parent's Qmm (0 and 1 both mean 1). gap_block vetoes a tier1/tier2 early
+// stop while the leader's STM gap (Qmm - Q) is below -gap_block (0 = off).
 struct QmmParams {
-    float blend = 0.0f;
     bool  force = false;
-    bool  gate  = false;
+    int   gate  = 0;
+    float gap_block = 0.0f;
 };
 
 // Per-move Qmm counters, reset by advance_root.
@@ -90,6 +91,12 @@ struct QmmStats {
     uint32_t forces_replaced = 0;    // a newer leader replaced a pending force
     uint32_t forces_blocked = 0;     // not set: a mate must-visit was pending
     uint32_t forces_overridden = 0;  // pending force cleared by a mate must-visit
+    uint32_t stop_blocks_t1 = 0;     // tier1 stops vetoed by gap_block
+    uint32_t stop_blocks_t2 = 0;     // tier2 stops vetoed by gap_block
+    int      first_block_sims = 0;   // root visits at the first veto, 0 if none
+    std::string first_block_leader;  // most-visited root move at the first veto
+    float    last_gap = std::numeric_limits<float>::quiet_NaN();  // leader STM
+                                     // Qmm - Q at the latest checkin
 };
 
 // ChildDetail — used for introspection / Python bindings
@@ -100,6 +107,7 @@ struct ChildDetail {
     float Qema = 0.0f;
     float Qdelta_sign = 0.0f;
     float prior = 0.0f;
+    float raw_prior = 0.0f;  // bare NN softmax, no noise or fudging
     float U = 0.0f;
     bool  is_terminal = false;
     float value = 0.0f;
@@ -110,7 +118,6 @@ struct ChildDetail {
     int   last_visit = 0;
     int   boosted_N = 0;   // visits the sharp boost decided
     float Qmm = 0.0f;      // minimax value (white-POV); the mean until Qmm is set
-    int   Qmm_N = 0;       // completed visits of the node supplying Qmm
     int   qmm_new_bests = 0;  // Qmm leader changes under this child this move
     float qmm_gap12 = 0.0f;   // STM-POV best - second Qmm candidate; NaN if < 2
     int   qmm_depth = 0;      // plies from this child to the node supplying Qmm
@@ -208,7 +215,6 @@ struct MCTSNode {
     // Qmm_second is an upper bound on the runner-up (stale-high is allowed).
     float Qmm = 0.0f;
     float Qmm_second = 0.0f;
-    int Qmm_N = 0;                  // n_done of the node supplying Qmm
     uint16_t Qmm_best_packed = 0;   // owner child's packed move
     bool Qmm_is_set = false;
     int qmm_new_bests = 0;          // leader changes; reset for root+1 each move
@@ -365,8 +371,6 @@ public:
 
     // completed backups a node needs before it tracks its own Qmm
     static constexpr int kQmmMinVisits = 3;
-    // completed backups a non-terminal child needs to join Qmm when gated
-    static constexpr int kQmmGateVisits = 5;
     uint64_t requeued_after_miss = 0;
 
     std::vector<MCTSNode*> pop_pending_to_inflight();
@@ -433,6 +437,8 @@ public:
     void set_sim_budget(float v);
     float sim_budget() const;
     int min_sims() const;
+    // base up to sim_budget / 2, 2 * base past it
+    int effective_mbs(int base) const;
 
     void set_uniform_eps(float v);
     float uniform_eps() const;
@@ -451,7 +457,7 @@ public:
     static constexpr size_t kSharpDepths = 8;
     std::array<uint32_t, kSharpDepths> sharp_by_depth() const { return sharp_by_depth_; }
 
-    void set_qmm_params(float blend, bool force, bool gate);
+    void set_qmm_params(bool force, int gate, float gap_block);
     const QmmParams& qmm_params() const { return qmm_; }
     const QmmStats& qmm_stats() const { return qmm_stats_; }
 
@@ -503,7 +509,7 @@ private:
     QmmStats qmm_stats_;
     std::array<uint32_t, kForcedDepths> forced_by_depth_{};
     const MCTSNode* root_leader_ = nullptr;  // most-visited root child
-    int qmm_gate_visits() const { return qmm_.gate ? kQmmGateVisits : 1; }
+    int qmm_gate_visits() const { return std::max(1, qmm_.gate); }
     void on_qmm_new_best(MCTSNode* n);
     void reset_root_leader();
 

@@ -621,15 +621,9 @@ static inline bool qmm_better(float stm, float a, float b) {
 // A child's value as its parent's Qmm sees it: the child's own Qmm once set,
 // else its mean over completed backups. False until the child has `gate`
 // completed backups; terminals are exact and qualify at one.
-static inline bool qmm_cand(const MCTSNode* ch, int gate, float& v, int& support) {
+static inline bool qmm_cand(const MCTSNode* ch, int gate, float& v) {
     if (!ch || ch->n_done < (ch->is_terminal ? 1 : gate)) return false;
-    if (ch->Qmm_is_set) {
-        v = ch->Qmm;
-        support = ch->Qmm_N;
-    } else {
-        v = ch->W / static_cast<float>(ch->n_done);
-        support = ch->n_done;
-    }
+    v = ch->Qmm_is_set ? ch->Qmm : ch->W / static_cast<float>(ch->n_done);
     return true;
 }
 
@@ -638,17 +632,14 @@ static void qmm_rescan(MCTSNode* p, int gate) {
     bool found = false;
     float best = 0.0f;
     float second = -stm * std::numeric_limits<float>::infinity();
-    int best_support = 0;
     uint16_t best_packed = 0;
 
     for (const auto& ce : p->ordered_children) {
         float v;
-        int s;
-        if (!qmm_cand(ce.child.get(), gate, v, s)) continue;
+        if (!qmm_cand(ce.child.get(), gate, v)) continue;
         if (!found || qmm_better(stm, v, best)) {
             if (found) second = best;
             best = v;
-            best_support = s;
             best_packed = ce.packed_move;
             found = true;
         } else if (qmm_better(stm, v, second)) {
@@ -660,7 +651,6 @@ static void qmm_rescan(MCTSNode* p, int gate) {
     if (!found) return;
     p->Qmm = best;
     p->Qmm_second = second;
-    p->Qmm_N = best_support;
     p->Qmm_best_packed = best_packed;
 }
 
@@ -672,8 +662,7 @@ static void qmm_update(MCTSNode* p, const MCTSNode* ch, int gate) {
     if (p->n_done < MCTSTree::kQmmMinVisits) return;
 
     float v;
-    int s;
-    if (!qmm_cand(ch, gate, v, s)) return;
+    if (!qmm_cand(ch, gate, v)) return;
     if (!p->Qmm_is_set) {
         qmm_rescan(p, gate);
         return;
@@ -682,7 +671,6 @@ static void qmm_update(MCTSNode* p, const MCTSNode* ch, int gate) {
 
     if (ch->packed_from_parent == p->Qmm_best_packed) {
         p->Qmm = v;
-        p->Qmm_N = s;
         if (qmm_better(stm, p->Qmm_second, v)) qmm_rescan(p, gate);
         return;
     }
@@ -690,7 +678,6 @@ static void qmm_update(MCTSNode* p, const MCTSNode* ch, int gate) {
     if (qmm_better(stm, v, p->Qmm)) {
         p->Qmm_second = p->Qmm;
         p->Qmm = v;
-        p->Qmm_N = s;
         p->Qmm_best_packed = ch->packed_from_parent;
     } else if (qmm_better(stm, v, p->Qmm_second)) {
         p->Qmm_second = v;
@@ -894,10 +881,11 @@ void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {
     MCTSNode* r = root_.get();
     if (!r) return;
 
-    // Scale eps by ply: full 0-30, half 31-60, none 61+
+    // Scale eps by ply: 1.5x 0-12, full 13-30, half 31-60, none 61+
     const size_t ply = r->board.game_ply();
     if (ply > 60) return;
     if (ply > 30) eps *= 0.5f;
+    else if (ply <= 12) eps = std::min(1.5f * eps, 1.0f);
 
     if (!r->is_expanded) {
         expand_with_uniform_priors_nolock(r);
@@ -1014,16 +1002,13 @@ void MCTSTree::set_contempt(float zero_q, float full_q, float fight_c) {
     refresh_contempt_nolock();
 }
 
-// Q blended with Qmm (QmmParams::blend), then the contempt draw penalty.
 float MCTSTree::contempt_q_eff(const MCTSNode* n) const {
     const int nv = n->visit_count();
     // terminals included: decisive ones carry no draw mass, so only terminal
     // draws (repetition, stalemate, 50-move) pick up the penalty
     if (nv <= 0) return n->Q;
-    float q = n->Q;
-    if (qmm_.blend > 0.0f && n->Qmm_is_set) q += qmm_.blend * (n->Qmm - n->Q);
     const float pd = n->p_draw / static_cast<float>(nv);
-    return q - contempt_dir_ * contempt_fight_c_ * contempt_t_ * pd;
+    return n->Q - contempt_dir_ * contempt_fight_c_ * contempt_t_ * pd;
 }
 
 // Reads the root's Q once enough results have landed and holds the decision
@@ -1512,8 +1497,7 @@ static void qmm_line_stats(const MCTSNode* ch, int gate, float& gap12, int& dept
     float best = 0.0f, second = 0.0f;
     for (const auto& ce : ch->ordered_children) {
         float v;
-        int s;
-        if (!qmm_cand(ce.child.get(), gate, v, s)) continue;
+        if (!qmm_cand(ce.child.get(), gate, v)) continue;
         if (n_cand == 0 || qmm_better(stm, v, best)) {
             second = best;
             best = v;
@@ -1555,6 +1539,7 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
         ChildDetail cd;
         cd.uci = backend::Board::uci_from_packed(ce.packed_move);
         cd.prior = ce.prior;
+        cd.raw_prior = ce.raw_prior;
 
         if (ch) {
             // need to do this first to capture true last visit
@@ -1573,8 +1558,7 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             cd.loss = ch->p_loss * inv;
             cd.visit_share = ch->visit_share;
             // below the gate, report the plain mean
-            if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm, cd.Qmm_N))
-                qmm_cand(ch, 1, cd.Qmm, cd.Qmm_N);
+            if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm)) qmm_cand(ch, 1, cd.Qmm);
             cd.qmm_new_bests = ch->qmm_new_bests;
             cd.forced_N = ch->forced_N;
             qmm_line_stats(ch, qmm_gate_visits(), cd.qmm_gap12, cd.qmm_depth);
@@ -1850,6 +1834,8 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
     row.Q1 = details[0].Q;
     row.Qema1 = details[0].Qema;
     row.dQ12 = flip * (details[0].Q - details[1].Q);
+    const float gap = flip * (details[0].Qmm - details[0].Q);
+    qmm_stats_.last_gap = gap;
 
     // JSD reference: previous checkin's top5 (filtered to this checkin's
     // top5 keys, renormalized), or normalized priors over ALL children on
@@ -1901,16 +1887,19 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
 
     if (sims_done < es_params_.min_sims) return;  // recorded, not eligible yet
 
-    if (tier1_check(rsc, details)) {
-        es_tripped_ = true;
-        es_stop_reason_ = "tier1";
+    const bool t1 = tier1_check(rsc, details);
+    if (!t1 && !tier2_check(rsc, details)) return;
+
+    if (qmm_.gap_block > 0.0f && gap < -qmm_.gap_block) {
+        ++(t1 ? qmm_stats_.stop_blocks_t1 : qmm_stats_.stop_blocks_t2);
+        if (!qmm_stats_.first_block_sims) {
+            qmm_stats_.first_block_sims = sims_done;
+            qmm_stats_.first_block_leader = details[0].uci;
+        }
         return;
     }
-    if (tier2_check(rsc, details)) {
-        es_tripped_ = true;
-        es_stop_reason_ = "tier2";
-        return;
-    }
+    es_tripped_ = true;
+    es_stop_reason_ = t1 ? "tier1" : "tier2";
 }
 
 bool MCTSTree::tier1_check(const std::optional<std::unordered_map<std::string, float>>& rsc,
@@ -2051,6 +2040,12 @@ int MCTSTree::min_sims() const {
     return es_params_.min_sims;
 }
 
+int MCTSTree::effective_mbs(int base) const {
+    std::lock_guard<std::mutex> g(tree_mutex_);
+    const int root_n = root_ ? root_->visit_count() : 0;
+    return (2.0f * root_n > sim_budget_) ? 2 * base : base;
+}
+
 void MCTSTree::set_uniform_eps(float v) {
     std::lock_guard<std::mutex> g(tree_mutex_);
     uniform_eps_ = v;
@@ -2077,12 +2072,13 @@ void MCTSTree::set_sharp_boost(int window_lo, int window_hi, float M, float boos
     sharp_ = SharpBoostParams{window_lo, window_hi, M, boost};
 }
 
-void MCTSTree::set_qmm_params(float blend, bool force, bool gate) {
-    if (!(blend >= 0.0f && blend <= 1.0f))
-        throw std::invalid_argument("qmm_params: blend must be in [0, 1]");
+void MCTSTree::set_qmm_params(bool force, int gate, float gap_block) {
+    if (gate < 0)
+        throw std::invalid_argument("qmm_params: gate must be >= 0");
+    if (!(gap_block >= 0.0f))
+        throw std::invalid_argument("qmm_params: gap_block must be >= 0");
     std::lock_guard<std::mutex> g(tree_mutex_);
-    qmm_ = QmmParams{blend, force, gate};
-    refresh_contempt_nolock();
+    qmm_ = QmmParams{force, gate, gap_block};
 }
 
 void MCTSTree::set_fpu_reduction(float v) {
