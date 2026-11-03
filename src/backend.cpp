@@ -258,6 +258,16 @@ bool Board::would_be_repetition(const std::string& uci, int count) const {
     return tmp.isRepetition(count);
 }
 
+void Board::repetitions_after(const uint16_t* packed, size_t n, uint8_t* out) const {
+    chess::Board tmp = board_;
+    for (size_t i = 0; i < n; ++i) {
+        const chess::Move m(packed[i]);
+        tmp.makeMove(m);
+        out[i] = static_cast<uint8_t>(tmp.countRepetitions());
+        tmp.unmakeMove(m);
+    }
+}
+
 std::string Board::side_to_move() const {
     return color_to_char(board_.sideToMove());
 }

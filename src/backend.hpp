@@ -105,6 +105,10 @@ public:
     // count = PRIOR occurrences after making uci, same convention as is_repetition()
     // (default 2 = would create a genuine threefold-repetition draw).
     bool would_be_repetition(const std::string& uci, int count = 2) const;
+    // count_repetitions() of the position each packed move leads to, written
+    // to out[i]: 0 = new, 1 = twofold, 2+ = would-be threefold. One board copy
+    // for all n moves.
+    void repetitions_after(const uint16_t* packed, size_t n, uint8_t* out) const;
 
     bool is_capture(const std::string& uci) const;
     bool gives_double_attack(const std::string& uci, bool include_king = false) const;

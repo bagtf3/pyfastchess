@@ -92,8 +92,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(
     uint16_t forced_packed = 0;
     if (take_must_visit_packed(forced_packed)) {
         ++cc->count_must_visit;
-        if (qmm_force_packed.exchange(0, std::memory_order_acq_rel))
-            ++cc->count_qmm_overridden;
+        qmm_force_packed.store(0, std::memory_order_release);
         for (size_t i = 0; i < n_child; ++i) {
             ChildEntry& ce = ordered_children[i];
             if (ce.packed_move != forced_packed) continue;
@@ -108,10 +107,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(
             ChildEntry& ce = ordered_children[i];
             if (ce.packed_move != qmm_packed) continue;
             MCTSNode* ch = get_or_create_child(ce);
-            if (ch) {
-                ++ch->forced_N;
-                ++cc->count_qmm_forced;
-            }
+            if (ch) ++ch->forced_N;
             return ch;
         }
     }
@@ -282,10 +278,7 @@ MCTSTree::MCTSTree(const backend::Board& root_board,
 
 // Internal variant of collect_one_leaf that reports reason
 CollectCounts MCTSTree::collect_one_leaf_tagged() {
-    CollectCounts cc = descend_and_resolve(root_.get());
-    qmm_stats_.forces_fired += cc.count_qmm_forced;
-    qmm_stats_.forces_overridden += cc.count_qmm_overridden;
-    return cc;
+    return descend_and_resolve(root_.get());
 }
 
 // The ordinary 1-by-1 descent from `start`, which is always the root.
@@ -324,14 +317,11 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
         // pass &cc so select_child_lazy_ptr increments count_puct
         const uint32_t sharp_before = cc.count_sharp;
-        const uint32_t forced_before = cc.count_qmm_forced;
         MCTSNode* child = node->select_child_lazy_ptr(
             this->c_puct_, &cc, this->sim_budget_, this->pruning_factor_,
             this->fpu_reduction_, this->sharp_);
         if (cc.count_sharp != sharp_before)
             ++sharp_by_depth_[std::min(last_path_.size() - 1, kSharpDepths - 1)];
-        if (cc.count_qmm_forced != forced_before)
-            ++forced_by_depth_[std::min(last_path_.size() - 1, kForcedDepths - 1)];
 
         // Selection failed on a node that is expanded and has children, so it
         // does not need expanding. Breaking here would fall through to
@@ -395,6 +385,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // expand with cached priors (placeholders; lazy children)
         // expand_with_priors should set children_have_priors = true
         expand_with_priors(node, pe->priors);
+        apply_rep_penalty(node, pe->value);
 
         if (node == root_.get() && dirichlet_eps_ > 0.0f && !noise_added_) {
             apply_root_noise_nolock(dirichlet_eps_, dirichlet_alpha_);
@@ -603,6 +594,8 @@ void MCTSTree::apply_result(
         uint64_t key = (node->zobrist != 0) ? node->zobrist : node->board.hash();
         priors_cache().insert(key, std::move(e));
     }
+    // after the cache write: repetition depends on history, the cache key does not
+    apply_rep_penalty(node, q);
 
     // auto-apply Dirichlet noise when root gets its first priors (after cache write)
     if (node == root_.get() && dirichlet_eps_ > 0.0f && !noise_added_) {
@@ -688,33 +681,9 @@ static void qmm_update(MCTSNode* p, const MCTSNode* ch, int gate) {
 // must-visit blocks the force; the mate slot for n is always written in the
 // child's backprop iteration, before n's own Qmm update.
 void MCTSTree::on_qmm_new_best(MCTSNode* n) {
-    ++n->qmm_new_bests;
-    if (n == root_.get()) {
-        ++qmm_stats_.root_new_bests;
-        qmm_stats_.root_last_new_best = n->visit_count();
-    }
     if (!qmm_.force) return;
-    if (n->must_visit_packed.load(std::memory_order_acquire)) {
-        ++qmm_stats_.forces_blocked;
-        return;
-    }
-    if (n->qmm_force_packed.exchange(n->Qmm_best_packed, std::memory_order_acq_rel))
-        ++qmm_stats_.forces_replaced;
-    ++qmm_stats_.forces_set;
-}
-
-void MCTSTree::reset_root_leader() {
-    root_leader_ = nullptr;
-    const MCTSNode* r = root_.get();
-    if (!r) return;
-    int best = 0;
-    for (const auto& ce : r->ordered_children) {
-        const MCTSNode* ch = ce.child.get();
-        if (ch && ch->visit_count() > best) {
-            best = ch->visit_count();
-            root_leader_ = ch;
-        }
-    }
+    if (n->must_visit_packed.load(std::memory_order_acquire)) return;
+    n->qmm_force_packed.store(n->Qmm_best_packed, std::memory_order_release);
 }
 
 // Public wrapper: acquires the lock and delegates to the nolock variant.
@@ -773,15 +742,6 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
             n->Qdelta_sign = n->Qdelta_sign * qdelta_d_ + qdelta_a_ * s;
             n->Qema = n->Qema * qema_d_ + qema_a_ * v_scalar;
             n->update_visit_share(p->visit_count() - 1, true);
-
-            if (n != root_leader_ &&
-                (!root_leader_ || n->visit_count() > root_leader_->visit_count())) {
-                if (root_leader_) {
-                    ++qmm_stats_.leader_flips;
-                    qmm_stats_.last_leader_flip = p->visit_count();
-                }
-                root_leader_ = n;
-            }
         }
 
         if (is_terminal) {
@@ -875,13 +835,52 @@ void MCTSTree::expand_with_priors(MCTSNode* node,
     node->children_have_priors = true;
 }
 
+void MCTSTree::apply_rep_penalty(MCTSNode* node, float q_white) {
+    // only the side to move that thinks it is winning is held off repeats;
+    // a level or losing side keeps its priors and may steer for the draw
+    if (!rep_penalty_ || node->get_stm_pov() * q_white <= kRepMinStmQ) return;
+    // a repeat needs at least 4 reversible plies, so below a halfmove clock
+    // of 3 no child can be one and the board copy is skipped
+    if (node->board.halfmove_clock() < 3) return;
+
+    auto& kids = node->ordered_children;
+    const size_t n = kids.size();
+    std::vector<uint16_t> packed(n);
+    std::vector<uint8_t> reps(n);
+    for (size_t i = 0; i < n; ++i) packed[i] = kids[i].packed_move;
+    node->board.repetitions_after(packed.data(), n, reps.data());
+
+    bool hit = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (!reps[i]) continue;
+        hit = true;
+        const float cap = (reps[i] >= 2) ? kRepPrior2 : kRepPrior1;
+        kids[i].prior = std::min(kids[i].prior, cap);
+    }
+    if (!hit) return;
+
+    float sum = 0.0f;
+    for (const auto& ce : kids) sum += ce.prior;
+    if (sum > 0.0f) {
+        const float inv = 1.0f / sum;
+        for (auto& ce : kids) ce.prior *= inv;
+    }
+    // selection scans children in prior order, so a penalized move must not
+    // keep its old slot
+    std::stable_sort(kids.begin(), kids.end(),
+                     [](const MCTSNode::ChildEntry& a, const MCTSNode::ChildEntry& b){
+                         return a.prior > b.prior;
+                     });
+}
+
 void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {
     if (eps <= 0.0f || alpha <= 0.0f) return;
 
     MCTSNode* r = root_.get();
     if (!r) return;
 
-    // Scale eps by ply: 1.5x 0-12, full 13-30, half 31-60, none 61+
+    // Scale eps by ply: 1.5x 0-12, full 13-30, half 31-60, none 61+.
+    // The ratios and ply splits may be parameterized later.
     const size_t ply = r->board.game_ply();
     if (ply > 60) return;
     if (ply > 30) eps *= 0.5f;
@@ -968,7 +967,6 @@ void MCTSTree::seed_new_root_plus_one() {
         if (!ch) continue;
         ch->Qema = ch->Q;
         ch->Qdelta_sign = 0.0f;
-        ch->qmm_new_bests = 0;
         ch->visit_share = static_cast<float>(ch->visit_count()) * inv;
         // match the tick convention used everywhere else: parent N minus one
         ch->last_visit = rn - 1;
@@ -1381,9 +1379,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     release_blocked_queue();   // raw node pointers do not survive the promotion
     noise_added_ = false;
     sharp_by_depth_.fill(0);
-    forced_by_depth_.fill(0);
-    qmm_stats_ = QmmStats{};
-    root_leader_ = nullptr;
+    gap_block_ = GapBlock{};
 
     auto old_root = std::move(root_);
     if (!old_root) return false;
@@ -1414,7 +1410,6 @@ bool MCTSTree::advance_root(const std::string& mv) {
 
             // promoted children were depth-2 and carry no EMA history
             seed_new_root_plus_one();
-            reset_root_leader();
 
             // reused subtree already has priors — apply noise now
             if (root_->children_have_priors && dirichlet_eps_ > 0.0f) {
@@ -1489,42 +1484,6 @@ std::pair<std::string, const MCTSNode*> MCTSTree::best() const {
     return { backend::Board::uci_from_packed(best_packed), best_ch };
 }
 
-// Exact STM-POV gap between ch's best and second Qmm candidates (NaN with
-// fewer than two), and the length of ch's Qmm owner chain.
-static void qmm_line_stats(const MCTSNode* ch, int gate, float& gap12, int& depth) {
-    const float stm = ch->get_stm_pov();
-    int n_cand = 0;
-    float best = 0.0f, second = 0.0f;
-    for (const auto& ce : ch->ordered_children) {
-        float v;
-        if (!qmm_cand(ce.child.get(), gate, v)) continue;
-        if (n_cand == 0 || qmm_better(stm, v, best)) {
-            second = best;
-            best = v;
-        } else if (n_cand == 1 || qmm_better(stm, v, second)) {
-            second = v;
-        }
-        ++n_cand;
-    }
-    gap12 = (n_cand >= 2) ? stm * (best - second)
-                          : std::numeric_limits<float>::quiet_NaN();
-
-    depth = 0;
-    const MCTSNode* node = ch;
-    while (node->Qmm_is_set) {
-        const MCTSNode* next = nullptr;
-        for (const auto& ce : node->ordered_children) {
-            if (ce.packed_move == node->Qmm_best_packed) {
-                next = ce.child.get();
-                break;
-            }
-        }
-        if (!next) break;
-        node = next;
-        ++depth;
-    }
-}
-
 std::vector<ChildDetail> MCTSTree::root_child_details() {
     std::vector<ChildDetail> out;
     MCTSNode* r = root_.get();
@@ -1559,9 +1518,7 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             cd.visit_share = ch->visit_share;
             // below the gate, report the plain mean
             if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm)) qmm_cand(ch, 1, cd.Qmm);
-            cd.qmm_new_bests = ch->qmm_new_bests;
             cd.forced_N = ch->forced_N;
-            qmm_line_stats(ch, qmm_gate_visits(), cd.qmm_gap12, cd.qmm_depth);
         }
 
         out.push_back(std::move(cd));
@@ -1835,7 +1792,6 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
     row.Qema1 = details[0].Qema;
     row.dQ12 = flip * (details[0].Q - details[1].Q);
     const float gap = flip * (details[0].Qmm - details[0].Q);
-    qmm_stats_.last_gap = gap;
 
     // JSD reference: previous checkin's top5 (filtered to this checkin's
     // top5 keys, renormalized), or normalized priors over ALL children on
@@ -1891,10 +1847,9 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
     if (!t1 && !tier2_check(rsc, details)) return;
 
     if (qmm_.gap_block > 0.0f && gap < -qmm_.gap_block) {
-        ++(t1 ? qmm_stats_.stop_blocks_t1 : qmm_stats_.stop_blocks_t2);
-        if (!qmm_stats_.first_block_sims) {
-            qmm_stats_.first_block_sims = sims_done;
-            qmm_stats_.first_block_leader = details[0].uci;
+        if (!gap_block_.sims) {
+            gap_block_.sims = sims_done;
+            gap_block_.leader = details[0].uci;
         }
         return;
     }
@@ -2064,6 +2019,16 @@ void MCTSTree::set_prior_clip_max(float v) {
 float MCTSTree::prior_clip_max() const {
     std::lock_guard<std::mutex> g(tree_mutex_);
     return prior_clip_max_;
+}
+
+void MCTSTree::set_rep_penalty(bool on) {
+    std::lock_guard<std::mutex> g(tree_mutex_);
+    rep_penalty_ = on;
+}
+
+bool MCTSTree::rep_penalty() const {
+    std::lock_guard<std::mutex> g(tree_mutex_);
+    return rep_penalty_;
 }
 
 void MCTSTree::set_sharp_boost(int window_lo, int window_hi, float M, float boost) {
