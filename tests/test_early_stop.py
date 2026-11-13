@@ -55,14 +55,16 @@ def run_search(fen, infer_fn, es_params, sim_budget=4000, batch=8,
     pf.raw_cache_clear()
 
     board = pf.Board(fen)
-    tree = pf.MCTSTree(board, 2.25, float(sim_budget), 1.2, 0.001, 0.65)
-    tree.set_early_stop_params(
-        min_sims=es_params.get("min_sims", 20),
+    tree = pf.MCTSTree(
+        board,
+        c_puct=2.25, sims_max=sim_budget, pruning_factor=1.2,
+        prior_uniform_eps=0.001, prior_clip_max=0.65,
+        sims_min=es_params.get("min_sims", 20),
         es_check_every=es_params.get("es_check_every", 20),
-        tier1_consec=es_params["tier1_consec"],
-        tier1_jsd_thresh=es_params["tier1_jsd_thresh"],
-        tier2_consec=es_params["tier2_consec"],
-        tier2_jsd_thresh=es_params["tier2_jsd_thresh"],
+        es_tier1_consec=es_params["tier1_consec"],
+        es_tier1_jsd_thresh=es_params["tier1_jsd_thresh"],
+        es_tier2_consec=es_params["tier2_consec"],
+        es_tier2_jsd_thresh=es_params["tier2_jsd_thresh"],
         rsc_min_visits=es_params.get("rsc_min_visits", 100),
     )
     forest = pf.MCTSForest()

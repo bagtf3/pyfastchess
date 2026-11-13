@@ -199,6 +199,41 @@ private:
     std::vector<py::object> trees_;
 };
 
+// Every SearchParams field plus the derived *_on_ flags, by name.
+static py::dict params_to_dict(const SearchParams& p) {
+    py::dict d;
+#define X(type, name, def) d[#name] = p.name;
+    SEARCH_PARAMS(X)
+#undef X
+#define X(name) d[#name] = p.name;
+    SEARCH_FLAGS(X)
+#undef X
+    return d;
+}
+
+// Writes each named field into p. Unknown names and the derived flags raise.
+static void params_update(SearchParams& p, const py::dict& d) {
+    for (auto kv : d) {
+        const auto k = kv.first.cast<std::string>();
+#define X(type, name, def) \
+        if (k == #name) { p.name = kv.second.cast<type>(); continue; }
+        SEARCH_PARAMS(X)
+#undef X
+        throw py::key_error("unknown or read-only search param: " + k);
+    }
+}
+
+// params: None, a dict or a SearchParams; kw wins over params.
+static SearchParams params_merge(SearchParams p, const py::object& params,
+                                 const py::kwargs& kw) {
+    if (py::isinstance<SearchParams>(params))
+        p = params.cast<SearchParams>();
+    else if (!params.is_none())
+        params_update(p, params.cast<py::dict>());
+    params_update(p, kw);
+    return p;
+}
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "pyfastchess core bindings";
 
@@ -389,7 +424,10 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("last_visit",     &ChildDetail::last_visit)
           .def_readonly("boosted_N",      &ChildDetail::boosted_N)
           .def_readonly("Qmm",            &ChildDetail::Qmm)
-          .def_readonly("forced_N",       &ChildDetail::forced_N);
+          .def_readonly("forced_N",       &ChildDetail::forced_N)
+          .def_readonly("Qdema",          &ChildDetail::Qdema)
+          .def_readonly("n_done",         &ChildDetail::n_done)
+          .def_readonly("Q_eff",          &ChildDetail::Q_eff);
 
      py::class_<GapBlock>(m, "GapBlock")
           .def_readonly("sims",   &GapBlock::sims)
@@ -399,8 +437,39 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("uci", &PVItem::uci)
           .def_readonly("visits", &PVItem::visits)
           .def_readonly("P", &PVItem::P)
-          .def_readonly("Q", &PVItem::Q);
-     
+          .def_readonly("Q", &PVItem::Q)
+          .def_readonly("Qmm", &PVItem::Qmm);
+
+     py::class_<CheckinSnapshot>(m, "CheckinSnapshot")
+          .def_readonly("sims",         &CheckinSnapshot::sims)
+          .def_readonly("n_done",       &CheckinSnapshot::n_done)
+          .def_readonly("ns",           &CheckinSnapshot::ns)
+          .def_readonly("tot_new",      &CheckinSnapshot::tot_new)
+          .def_readonly("tot_cached",   &CheckinSnapshot::tot_cached)
+          .def_readonly("tot_terminal", &CheckinSnapshot::tot_terminal)
+          .def_readonly("tot_blocked",  &CheckinSnapshot::tot_blocked)
+          .def_readonly("inflight",     &CheckinSnapshot::inflight)
+          .def_readonly("jsd",          &CheckinSnapshot::jsd)
+          .def_readonly("delta_12",     &CheckinSnapshot::delta_12)
+          .def_readonly("dQ12",         &CheckinSnapshot::dQ12)
+          .def_readonly("tier1_fail",   &CheckinSnapshot::tier1_fail)
+          .def_readonly("tier2_fail",   &CheckinSnapshot::tier2_fail)
+          .def_readonly("would_stop",   &CheckinSnapshot::would_stop)
+          .def_readonly("reason",       &CheckinSnapshot::reason)
+          .def_readonly("gap_veto",     &CheckinSnapshot::gap_veto)
+          .def_readonly("rsc_argmax",   &CheckinSnapshot::rsc_argmax)
+          .def_readonly("root_Q",       &CheckinSnapshot::root_Q)
+          .def_readonly("root_Qmm",     &CheckinSnapshot::root_Qmm)
+          .def_readonly("root_win",     &CheckinSnapshot::root_win)
+          .def_readonly("root_draw",    &CheckinSnapshot::root_draw)
+          .def_readonly("root_loss",    &CheckinSnapshot::root_loss)
+          .def_readonly("avg_depth",    &CheckinSnapshot::avg_depth)
+          .def_readonly("max_depth",    &CheckinSnapshot::max_depth)
+          .def_readonly("children",     &CheckinSnapshot::children)
+          .def_readonly("rcs",          &CheckinSnapshot::rcs)
+          .def_readonly("pv1",          &CheckinSnapshot::pv1)
+          .def_readonly("pv2",          &CheckinSnapshot::pv2);
+
      py::class_<EsCheckinRow>(m, "EsCheckinRow")
           .def_readonly("sims",      &EsCheckinRow::sims)
           .def_readonly("jsd",       &EsCheckinRow::jsd)
@@ -476,6 +545,21 @@ PYBIND11_MODULE(_core, m) {
                return out;
           });
 
+     // --- SearchParams ---
+     {
+          py::class_<SearchParams> sp(m, "SearchParams");
+          sp.def(py::init([](py::kwargs kw) {
+                    return params_merge(SearchParams(), py::none(), kw);
+               }), "Defaults, with any keyword args applied.")
+            .def("to_dict", &params_to_dict);
+#define X(type, name, def) sp.def_readwrite(#name, &SearchParams::name);
+          SEARCH_PARAMS(X)
+#undef X
+#define X(name) sp.def_readonly(#name, &SearchParams::name);
+          SEARCH_FLAGS(X)
+#undef X
+     }
+
      // --- MCTSTree ---
      py::class_<MCTSTree>(m, "MCTSTree")
           .def("__repr__", [](const MCTSTree& t){
@@ -494,48 +578,36 @@ PYBIND11_MODULE(_core, m) {
                     << ">";
                return oss.str();
           })
-          .def(py::init([](const backend::Board& board,
-                         float c_puct,
-                         float sim_budget,
-                         float pruning_factor,
-                         float uniform_eps,
-                         float prior_clip_max
-                    ) {
-               return new MCTSTree(board, c_puct, sim_budget, pruning_factor,
-                                   uniform_eps, prior_clip_max);
+          .def(py::init([](const backend::Board& board, py::object params,
+                           py::kwargs kw) {
+               return new MCTSTree(board, params_merge(SearchParams(), params, kw));
           }),
-               py::arg("board"),
-               py::arg("c_puct") = 1.5f,
-               py::arg("sim_budget") = 800.0f,
-               py::arg("pruning_factor") = 1.2f,
-               py::arg("uniform_eps") = 0.05f,
-               py::arg("prior_clip_max") = 0.65f,
-               "Create MCTSTree in C++")
+               py::arg("board"), py::arg("params") = py::none(),
+               "Create MCTSTree. params: dict or SearchParams; keyword args "
+               "override it; missing fields take the SearchParams defaults.")
 
-          .def("set_cpuct", &MCTSTree::set_cpuct, py::arg("c_puct"))
-          .def("cpuct", &MCTSTree::cpuct)
-          .def("set_sim_budget", &MCTSTree::set_sim_budget, py::arg("sim_budget"))
-          .def("sim_budget", &MCTSTree::sim_budget)
-          .def("min_sims", &MCTSTree::min_sims)
+          .def("set_params", [](MCTSTree& t, py::object params, py::kwargs kw) {
+               t.apply_params(params_merge(t.params(), params, kw));
+          }, py::arg("params") = py::none(),
+               "Merge params (dict or SearchParams) and keyword args into the "
+               "current params. Unknown names raise KeyError.")
+          .def("get_params", [](const MCTSTree& t, py::args names) {
+               py::dict all = params_to_dict(t.params());
+               if (names.empty()) return all;
+               py::dict out;
+               for (auto n : names) {
+                    const auto k = n.cast<std::string>();
+                    if (all.contains(k)) out[k.c_str()] = all[k.c_str()];
+                    else out[k.c_str()] = py::none();
+               }
+               return out;
+          }, "Every param and derived *_on_ flag, or just the named ones "
+             "(unknown names map to None).")
+
           .def("effective_mbs", &MCTSTree::effective_mbs, py::arg("base"),
                py::arg("start_cap") = 0)
-          .def("set_uniform_eps", &MCTSTree::set_uniform_eps, py::arg("uniform_eps"))
-          .def("uniform_eps", &MCTSTree::uniform_eps)
-          .def("set_prior_clip_max", &MCTSTree::set_prior_clip_max, py::arg("prior_clip_max"))
-          .def("prior_clip_max", &MCTSTree::prior_clip_max)
-
-          .def("set_fpu_reduction", &MCTSTree::set_fpu_reduction, py::arg("fpu_reduction"))
-          .def("set_sharp_boost", &MCTSTree::set_sharp_boost,
-               py::arg("window_lo"), py::arg("window_hi"), py::arg("M"), py::arg("boost"))
           .def("sharp_by_depth", &MCTSTree::sharp_by_depth)
-          .def("set_qmm_params", &MCTSTree::set_qmm_params,
-               py::arg("force"), py::arg("gate"), py::arg("gap_block"))
           .def("gap_block", &MCTSTree::gap_block)
-          .def("fpu_reduction", &MCTSTree::fpu_reduction)
-          .def("set_qema_span", &MCTSTree::set_qema_span, py::arg("span"))
-          .def("qema_span", &MCTSTree::qema_span)
-          .def("set_qdelta_span", &MCTSTree::set_qdelta_span, py::arg("span"))
-          .def("qdelta_span", &MCTSTree::qdelta_span)
           .def("collect_one_leaf", &MCTSTree::collect_one_leaf,
                py::return_value_policy::reference_internal)  // <- ties node lifetime to 'self'
           
@@ -657,73 +729,21 @@ PYBIND11_MODULE(_core, m) {
                py::arg("max_len") = 24, py::arg("start_move") = "")
           .def("robust_selection_criteria",
                &MCTSTree::robust_selection_criteria,
-               py::arg("top_n") = 5,
-               py::arg("min_visits") = 100)
+               py::arg("top_n") = -1,
+               py::arg("min_visits") = -1,
+               "top_n / min_visits < 0 take rsc_top_n / rsc_min_visits from params.")
           .def("advance_root", &MCTSTree::advance_root, py::arg("move_uci"),
                py::call_guard<py::gil_scoped_acquire>())
 
-          .def("set_dirichlet", &MCTSTree::set_dirichlet,
-               py::arg("eps"), py::arg("alpha"),
-               "Set automatic Dirichlet noise params (eps=0 disables).")
-          .def("dirichlet_eps", &MCTSTree::dirichlet_eps)
-          .def("dirichlet_alpha", &MCTSTree::dirichlet_alpha)
-          .def("set_reuse_tree", &MCTSTree::set_reuse_tree, py::arg("reuse"),
-               "Enable or disable tree reuse on advance_root.")
-          .def("reuse_tree", &MCTSTree::reuse_tree,
-               "Return whether tree reuse is enabled.")
-
-          .def("set_vscale", &MCTSTree::set_vscale, py::arg("v"),
-               "Set value scale: multiplied into (win-loss) during backprop.")
-          .def("vscale", &MCTSTree::vscale)
-
-          .def("set_contempt", &MCTSTree::set_contempt,
-               py::arg("zero_q"), py::arg("full_q"), py::arg("fight_c"),
-               "Root-latched contempt: once the root has 100 completed results, its Q decides the favoured side and a factor ramping from 0 at |Q|=zero_q to fight_c at |Q|=full_q. Every node then gets Q_eff = Q - sign(root Q)*factor*p_draw: the favoured side fights for wins, the other seeks draws. Re-decided on advance_root. zero_q must be >= 0.")
-          .def("contempt_zero_q",  &MCTSTree::contempt_zero_q)
-          .def("contempt_full_q",  &MCTSTree::contempt_full_q)
-          .def("contempt_fight_c", &MCTSTree::contempt_fight_c)
-
-          .def("set_tempscale_entropy_target", &MCTSTree::set_tempscale_entropy_target, py::arg("v"))
-          .def("tempscale_entropy_target",     &MCTSTree::tempscale_entropy_target)
-          .def("set_tempscale_trigger_q",      &MCTSTree::set_tempscale_trigger_q, py::arg("v"))
-          .def("tempscale_trigger_q",          &MCTSTree::tempscale_trigger_q)
-
-          .def("set_early_stop_params",
-               [](MCTSTree& t,
-                  int min_sims, int es_check_every,
-                  int tier1_consec, float tier1_jsd_thresh,
-                  int tier2_consec, float tier2_jsd_thresh,
-                  float rsc_visit_share_floor, float rsc_margin,
-                  int rsc_top_n, int rsc_min_visits,
-                  float tier1_dq12_floor, float tier1_qema_veto) {
-                    EarlyStopParams p;
-                    p.min_sims = min_sims;
-                    p.es_check_every = es_check_every;
-                    p.es_tier1_consec = tier1_consec;
-                    p.es_tier1_jsd_thresh = tier1_jsd_thresh;
-                    p.es_tier2_consec = tier2_consec;
-                    p.es_tier2_jsd_thresh = tier2_jsd_thresh;
-                    p.rsc_visit_share_floor = rsc_visit_share_floor;
-                    p.rsc_margin = rsc_margin;
-                    p.rsc_top_n = rsc_top_n;
-                    p.rsc_min_visits = rsc_min_visits;
-                    p.tier1_dq12_floor = tier1_dq12_floor;
-                    p.tier1_qema_veto = tier1_qema_veto;
-                    t.set_early_stop_params(p);
-               },
-               py::arg("min_sims"), py::arg("es_check_every"),
-               py::arg("tier1_consec"), py::arg("tier1_jsd_thresh"),
-               py::arg("tier2_consec"), py::arg("tier2_jsd_thresh"),
-               py::arg("rsc_visit_share_floor") = 0.15f,
-               py::arg("rsc_margin") = 0.05f,
-               py::arg("rsc_top_n") = 5,
-               py::arg("rsc_min_visits") = 100,
-               py::arg("tier1_dq12_floor") = -0.25f,
-               py::arg("tier1_qema_veto") = 0.2f)
           .def("reset_early_stop", &MCTSTree::reset_early_stop)
           .def_property_readonly("es_tripped", &MCTSTree::es_tripped)
           .def_property_readonly("es_stop_reason", &MCTSTree::es_stop_reason)
           .def("es_debug_rows", &MCTSTree::es_debug_rows)
+          .def("gather_stop_stats", &MCTSTree::gather_stop_stats,
+               "es_record_all snapshots this move, plus a final one when the "
+               "search has moved past the last check-in.")
+          .def("latest_checkin", &MCTSTree::latest_checkin,
+               "Newest es_record_all snapshot this move, or None.")
 
           .def_property_readonly("epoch", &MCTSTree::epoch);
 
