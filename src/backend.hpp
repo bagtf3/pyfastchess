@@ -52,6 +52,7 @@ static constexpr size_t TOTAL_MOVE_SPACE = 64 * MOVE_TO_WIDTH; // 4288
 struct TerminalOrMoves {
     std::optional<float> terminal_value;   // white-POV: -1, 0, +1
     chess::Movelist moves;
+    int rep = 0;   // prior occurrences of the position; 0 or 1 when not terminal
 };
 
 struct LegalMaskandMap {
@@ -88,6 +89,11 @@ public:
 
     std::uint64_t hash() const;
     std::uint64_t zobrist_full() const;
+    // hash() salted by repetition count and a halfmove-clock bucket, so the
+    // caches keep repeated and near-fifty-move positions apart. Pass rep when
+    // it is already known (terminal_or_legal_moves) to skip the scan.
+    std::uint64_t cache_key() const;
+    std::uint64_t cache_key(int rep) const;
 
     // Prefer this internally. side_to_move() builds a std::string just to
     // report one bit, and it was being called on hot paths to do it.
@@ -105,10 +111,6 @@ public:
     // count = PRIOR occurrences after making uci, same convention as is_repetition()
     // (default 2 = would create a genuine threefold-repetition draw).
     bool would_be_repetition(const std::string& uci, int count = 2) const;
-    // count_repetitions() of the position each packed move leads to, written
-    // to out[i]: 0 = new, 1 = twofold, 2+ = would-be threefold. One board copy
-    // for all n moves.
-    void repetitions_after(const uint16_t* packed, size_t n, uint8_t* out) const;
 
     bool is_capture(const std::string& uci) const;
     bool gives_double_attack(const std::string& uci, bool include_king = false) const;

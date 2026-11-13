@@ -88,7 +88,7 @@ public:
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
                 uint64_t z = n->zobrist;
-                if (z == 0) { z = n->board.hash(); n->zobrist = z; }
+                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
                 entries.push_back({z, &n->board});
             }
         }
@@ -123,7 +123,7 @@ public:
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
                 uint64_t z = n->zobrist;
-                if (z == 0) { z = n->board.hash(); n->zobrist = z; }
+                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
                 entries.push_back({z, &n->board});
             }
         }
@@ -163,7 +163,7 @@ public:
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
                 uint64_t z = n->zobrist;
-                if (z == 0) { z = n->board.hash(); n->zobrist = z; }
+                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
                 entries.push_back({z, &n->board});
             }
         }
@@ -213,6 +213,10 @@ PYBIND11_MODULE(_core, m) {
                "Return the 64-bit incremental Zobrist key (fast).")
           .def("zobrist_full", &backend::Board::zobrist_full,
                "Recompute the 64-bit Zobrist key from scratch (slow).")
+          .def("cache_key",
+               py::overload_cast<>(&backend::Board::cache_key, py::const_),
+               "hash() salted by repetition count and halfmove-clock bucket "
+               "(the key the MCTS caches use).")
           .def("legal_moves", &backend::Board::legal_moves,
                "Return legal moves as a list of UCI strings.")
 
@@ -513,13 +517,12 @@ PYBIND11_MODULE(_core, m) {
           .def("set_sim_budget", &MCTSTree::set_sim_budget, py::arg("sim_budget"))
           .def("sim_budget", &MCTSTree::sim_budget)
           .def("min_sims", &MCTSTree::min_sims)
-          .def("effective_mbs", &MCTSTree::effective_mbs, py::arg("base"))
+          .def("effective_mbs", &MCTSTree::effective_mbs, py::arg("base"),
+               py::arg("start_cap") = 0)
           .def("set_uniform_eps", &MCTSTree::set_uniform_eps, py::arg("uniform_eps"))
           .def("uniform_eps", &MCTSTree::uniform_eps)
           .def("set_prior_clip_max", &MCTSTree::set_prior_clip_max, py::arg("prior_clip_max"))
           .def("prior_clip_max", &MCTSTree::prior_clip_max)
-          .def("set_rep_penalty", &MCTSTree::set_rep_penalty, py::arg("on"))
-          .def("rep_penalty", &MCTSTree::rep_penalty)
 
           .def("set_fpu_reduction", &MCTSTree::set_fpu_reduction, py::arg("fpu_reduction"))
           .def("set_sharp_boost", &MCTSTree::set_sharp_boost,
@@ -560,7 +563,7 @@ PYBIND11_MODULE(_core, m) {
 
                     uint64_t z = n->zobrist;
                     if (z == 0) {
-                        z = n->board.hash();
+                        z = t.node_key(n->board);
                         n->zobrist = z;
                     }
 

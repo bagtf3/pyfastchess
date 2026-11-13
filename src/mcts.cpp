@@ -76,8 +76,9 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(
         backend::Board childb = board;
         if (!childb.push_packed(ce.packed_move)) return nullptr;
 
+        // zobrist stays 0: the tree keys the leaf after its terminal check,
+        // which already counts repetitions
         auto up = std::make_unique<MCTSNode>(childb, this, ce.packed_move);
-        up->zobrist = childb.hash();
         const float fpu_adj = fpu_reduction * this->get_stm_pov();
         up->Q     = this->Q;
         up->Q_eff = this->Q_eff - fpu_adj;
@@ -272,7 +273,7 @@ MCTSTree::MCTSTree(const backend::Board& root_board,
     prior_clip_max_(prior_clip_max)
 {
     // set root zobrist from the provided board
-    root_->zobrist = root_board.hash();
+    root_->zobrist = node_key(root_board);
 
 }
 
@@ -376,7 +377,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     
     uint64_t key = node->zobrist;
     if (key == 0) {
-        key = node->board.hash();
+        key = node_key(node->board, tom.rep);
         node->zobrist = key;
     }
 
@@ -385,7 +386,6 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // expand with cached priors (placeholders; lazy children)
         // expand_with_priors should set children_have_priors = true
         expand_with_priors(node, pe->priors);
-        apply_rep_penalty(node, pe->value);
 
         if (node == root_.get() && dirichlet_eps_ > 0.0f && !noise_added_) {
             apply_root_noise_nolock(dirichlet_eps_, dirichlet_alpha_);
@@ -591,11 +591,9 @@ void MCTSTree::apply_result(
             e.priors.push_back({ce.packed_move, ce.move_idx, ce.prior, ce.raw_prior});
         }
 
-        uint64_t key = (node->zobrist != 0) ? node->zobrist : node->board.hash();
+        uint64_t key = (node->zobrist != 0) ? node->zobrist : node_key(node->board);
         priors_cache().insert(key, std::move(e));
     }
-    // after the cache write: repetition depends on history, the cache key does not
-    apply_rep_penalty(node, q);
 
     // auto-apply Dirichlet noise when root gets its first priors (after cache write)
     if (node == root_.get() && dirichlet_eps_ > 0.0f && !noise_added_) {
@@ -833,44 +831,6 @@ void MCTSTree::expand_with_priors(MCTSNode* node,
 
     node->is_expanded = true;
     node->children_have_priors = true;
-}
-
-void MCTSTree::apply_rep_penalty(MCTSNode* node, float q_white) {
-    // only the side to move that thinks it is winning is held off repeats;
-    // a level or losing side keeps its priors and may steer for the draw
-    if (!rep_penalty_ || node->get_stm_pov() * q_white <= kRepMinStmQ) return;
-    // a repeat needs at least 4 reversible plies, so below a halfmove clock
-    // of 3 no child can be one and the board copy is skipped
-    if (node->board.halfmove_clock() < 3) return;
-
-    auto& kids = node->ordered_children;
-    const size_t n = kids.size();
-    std::vector<uint16_t> packed(n);
-    std::vector<uint8_t> reps(n);
-    for (size_t i = 0; i < n; ++i) packed[i] = kids[i].packed_move;
-    node->board.repetitions_after(packed.data(), n, reps.data());
-
-    bool hit = false;
-    for (size_t i = 0; i < n; ++i) {
-        if (!reps[i]) continue;
-        hit = true;
-        const float cap = (reps[i] >= 2) ? kRepPrior2 : kRepPrior1;
-        kids[i].prior = std::min(kids[i].prior, cap);
-    }
-    if (!hit) return;
-
-    float sum = 0.0f;
-    for (const auto& ce : kids) sum += ce.prior;
-    if (sum > 0.0f) {
-        const float inv = 1.0f / sum;
-        for (auto& ce : kids) ce.prior *= inv;
-    }
-    // selection scans children in prior order, so a penalized move must not
-    // keep its old slot
-    std::stable_sort(kids.begin(), kids.end(),
-                     [](const MCTSNode::ChildEntry& a, const MCTSNode::ChildEntry& b){
-                         return a.prior > b.prior;
-                     });
 }
 
 void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {
@@ -1437,7 +1397,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     inflight_nodes_.clear();
 
     root_ = std::make_unique<MCTSNode>(nb, nullptr, uint16_t(0));
-    root_->zobrist = nb.hash();
+    root_->zobrist = node_key(nb);
     latch_contempt_nolock();   // fresh root: resets to neutral until warmed up
     return true;
 }
@@ -1995,10 +1955,12 @@ int MCTSTree::min_sims() const {
     return es_params_.min_sims;
 }
 
-int MCTSTree::effective_mbs(int base) const {
+int MCTSTree::effective_mbs(int base, int start_cap) const {
     std::lock_guard<std::mutex> g(tree_mutex_);
     const int root_n = root_ ? root_->visit_count() : 0;
-    return (2.0f * root_n > sim_budget_) ? 2 * base : base;
+    float start = 0.5f * sim_budget_;
+    if (start_cap > 0) start = std::min(start, static_cast<float>(start_cap));
+    return (root_n > start) ? 2 * base : base;
 }
 
 void MCTSTree::set_uniform_eps(float v) {
@@ -2021,14 +1983,8 @@ float MCTSTree::prior_clip_max() const {
     return prior_clip_max_;
 }
 
-void MCTSTree::set_rep_penalty(bool on) {
-    std::lock_guard<std::mutex> g(tree_mutex_);
-    rep_penalty_ = on;
-}
-
-bool MCTSTree::rep_penalty() const {
-    std::lock_guard<std::mutex> g(tree_mutex_);
-    return rep_penalty_;
+uint64_t MCTSTree::node_key(const backend::Board& b, int rep) const {
+    return rep < 0 ? b.cache_key() : b.cache_key(rep);
 }
 
 void MCTSTree::set_sharp_boost(int window_lo, int window_hi, float M, float boost) {

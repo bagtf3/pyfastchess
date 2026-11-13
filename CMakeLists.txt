@@ -23,7 +23,7 @@ target_include_directories(pyfastchess._core PRIVATE
 
 target_compile_features(pyfastchess._core PRIVATE cxx_std_17)
 if (MSVC)
-  target_compile_options(pyfastchess._core PRIVATE /permissive- /Zc:__cplusplus)
+  target_compile_options(pyfastchess._core PRIVATE /permissive- /Zc:__cplusplus /arch:AVX2)
 endif()
 
 # Keep the module name stable so "import pyfastchess._core" works

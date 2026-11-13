@@ -418,8 +418,9 @@ public:
     void set_sim_budget(float v);
     float sim_budget() const;
     int min_sims() const;
-    // base up to sim_budget / 2, 2 * base past it
-    int effective_mbs(int base) const;
+    // base up to min(start_cap, sim_budget / 2), 2 * base past it;
+    // start_cap <= 0 means no cap
+    int effective_mbs(int base, int start_cap = 0) const;
 
     void set_uniform_eps(float v);
     float uniform_eps() const;
@@ -427,16 +428,10 @@ public:
     void set_prior_clip_max(float v);
     float prior_clip_max() const;
 
-    // Repetition prior penalty, at any node whose side to move is winning
-    // (its own NN value, STM Q > kRepMinStmQ): a move back into a position
-    // seen once before gets min(prior, kRepPrior1), one that would make a
-    // threefold min(prior, kRepPrior2), then the node's priors renormalize.
-    // Applied after the priors cache, which keeps the unpenalized priors.
-    void set_rep_penalty(bool on);
-    bool rep_penalty() const;
-    static constexpr float kRepPrior1 = 0.10f;
-    static constexpr float kRepPrior2 = 0.05f;
-    static constexpr float kRepMinStmQ = 0.05f;
+    // Cache key for b: zobrist salted by repetition count and halfmove bucket
+    // (Board::cache_key), so a repeated position gets its own NN eval instead
+    // of the first occurrence's. rep < 0 scans for it.
+    uint64_t node_key(const backend::Board& b, int rep = -1) const;
 
     void set_fpu_reduction(float v);
     float fpu_reduction() const;
@@ -488,7 +483,6 @@ private:
     float pruning_factor_ = 1.2f;
     float uniform_eps_ = 0.05f;
     float prior_clip_max_ = 0.65f;
-    bool rep_penalty_ = false;
     float fpu_reduction_ = 0.1f;
 
     SharpBoostParams sharp_;
@@ -561,7 +555,6 @@ private:
     // Expand from an already-generated movelist (skips a redundant movegen).
     void expand_with_uniform_priors(MCTSNode* node, const chess::Movelist& ml);
     void expand_with_priors(MCTSNode* node, const std::vector<PriorEntry>& priors);
-    void apply_rep_penalty(MCTSNode* node, float q_white);
     
     void filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch);
 

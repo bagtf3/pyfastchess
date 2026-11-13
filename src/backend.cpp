@@ -130,6 +130,64 @@ std::uint64_t Board::zobrist_full() const {
     return board_.zobrist();
 }
 
+// Cache-key salts, one independent value per (repetition, halfmove bucket)
+// cell, so no XOR of two cells can line up across the table. Buckets count
+// plies: wide while far from the fifty-move draw, one per ply at the end.
+// The no-repeat cells of the two lowest buckets stay unsalted, so most
+// positions keep their bare zobrist key.
+namespace {
+constexpr int kHmcBuckets = 11;
+
+constexpr int hmc_bucket(int hmc) {
+    return hmc < 80 ? hmc / 20
+         : hmc < 90 ? 4
+         : hmc < 95 ? 5
+         : std::min(hmc, 99) - 89;
+}
+
+constexpr std::uint64_t splitmix64(std::uint64_t& s) {
+    std::uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+struct SaltTable { std::uint64_t v[2][kHmcBuckets]; };
+
+constexpr SaltTable make_salts() {
+    SaltTable t{};
+    std::uint64_t s = 0x5845524345535331ULL;
+    for (int r = 0; r < 2; ++r)
+        for (int b = 0; b < kHmcBuckets; ++b)
+            t.v[r][b] = (r == 0 && b < 2) ? 0 : splitmix64(s);
+    return t;
+}
+
+constexpr SaltTable kSalts = make_salts();
+
+constexpr bool salts_distinct() {
+    for (int i = 2; i < 2 * kHmcBuckets; ++i) {
+        const std::uint64_t a = kSalts.v[i / kHmcBuckets][i % kHmcBuckets];
+        if (a == 0) return false;
+        for (int j = i + 1; j < 2 * kHmcBuckets; ++j)
+            if (a == kSalts.v[j / kHmcBuckets][j % kHmcBuckets]) return false;
+    }
+    return true;
+}
+static_assert(salts_distinct(), "cache-key salts must be nonzero and distinct");
+static_assert(hmc_bucket(99) == kHmcBuckets - 1, "hmc buckets must end at ply 99");
+}  // namespace
+
+std::uint64_t Board::cache_key() const {
+    // a repeat needs at least 4 reversible plies
+    return cache_key(board_.halfMoveClock() >= 4 ? board_.countRepetitions() : 0);
+}
+
+std::uint64_t Board::cache_key(int rep) const {
+    const int hmc = static_cast<int>(board_.halfMoveClock());
+    return board_.hash() ^ kSalts.v[std::min(rep, 1)][hmc_bucket(hmc)];
+}
+
 bool Board::gives_double_attack(const std::string& uci, bool include_king) const {
     using chess::Color;
     using chess::PieceType;
@@ -256,16 +314,6 @@ bool Board::would_be_repetition(const std::string& uci, int count) const {
     chess::Board tmp = board_;      // cheap copy, keeps this method const
     tmp.makeMove(mv);
     return tmp.isRepetition(count);
-}
-
-void Board::repetitions_after(const uint16_t* packed, size_t n, uint8_t* out) const {
-    chess::Board tmp = board_;
-    for (size_t i = 0; i < n; ++i) {
-        const chess::Move m(packed[i]);
-        tmp.makeMove(m);
-        out[i] = static_cast<uint8_t>(tmp.countRepetitions());
-        tmp.unmakeMove(m);
-    }
 }
 
 std::string Board::side_to_move() const {
@@ -714,7 +762,14 @@ TerminalOrMoves Board::terminal_or_legal_moves() const noexcept {
         return out;
     }
 
-    if (board_.isInsufficientMaterial() || board_.isRepetition()) {
+    if (board_.isInsufficientMaterial()) {
+        out.terminal_value = 0.0f;
+        return out;
+    }
+
+    // one scan serves both the threefold check and the cache-key salt
+    out.rep = board_.countRepetitions();
+    if (out.rep >= 2) {
         out.terminal_value = 0.0f;
         return out;
     }
