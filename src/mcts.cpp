@@ -290,8 +290,6 @@ void MCTSTree::apply_params(const SearchParams& p) {
     qema_d_ = 1.0f - qema_a_;
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
     qdelta_d_ = 1.0f - qdelta_a_;
-    qdema_a_ = 2.0f / (q.qdema_span + 1.0f);
-    qdema_d_ = 1.0f - qdema_a_;
 
     const int span = std::max(q.es_tier1_consec, q.es_tier2_consec) * q.es_check_every;
     es_collect_start_ = q.es_record_all ? 0 : std::max(0, q.sims_min - span);
@@ -299,6 +297,21 @@ void MCTSTree::apply_params(const SearchParams& p) {
     if (contempt_changed && root_) {
         latch_contempt_nolock();
         refresh_contempt_nolock();
+    }
+
+    // A raised sims_max resumes a search that stopped "full": the budget
+    // stop clears and check-ins carry on from the last whole interval. The
+    // full stop fires before that sim's check-in, so record_all takes it here.
+    const int root_n = root_ ? root_->visit_count() : 0;
+    if (es_tripped_ && es_stop_reason_ == "full" && root_n < q.sims_max) {
+        es_tripped_ = false;
+        es_stop_reason_.clear();
+        if (q.es_check_every > 0)
+            es_last_check_sims_ = root_n - root_n % q.es_check_every;
+        if (q.es_record_all) {
+            auto [rsc, details] = robust_selection_criteria();
+            es_snapshots_.push_back(take_snapshot(root_n, rsc, details));
+        }
     }
 }
 
@@ -769,7 +782,6 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
             // sign of (v - Q_pre) relative to STM POV
             const float s = ((v_scalar > q_pre) - (v_scalar < q_pre)) * pov;
             n->Qdelta_sign = n->Qdelta_sign * qdelta_d_ + qdelta_a_ * s;
-            n->Qdema = n->Qdema * qdema_d_ + qdema_a_ * (v_scalar - q_pre) * pov;
             n->Qema = n->Qema * qema_d_ + qema_a_ * v_scalar;
             n->update_visit_share(p->visit_count() - 1, true);
         }
@@ -960,7 +972,6 @@ void MCTSTree::seed_new_root_plus_one() {
         if (!ch) continue;
         ch->Qema = ch->Q;
         ch->Qdelta_sign = 0.0f;
-        ch->Qdema = 0.0f;
         ch->visit_share = static_cast<float>(ch->visit_count()) * inv;
         // match the tick convention used everywhere else: parent N minus one
         ch->last_visit = rn - 1;
@@ -1490,7 +1501,6 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             // below the gate, report the plain mean
             if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm)) qmm_cand(ch, 1, cd.Qmm);
             cd.forced_N = ch->forced_N;
-            cd.Qdema = ch->Qdema;
             cd.n_done = ch->n_done;
             cd.Q_eff = ch->Q_eff;
         }
@@ -1769,7 +1779,6 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
     row.Q1 = details[0].Q;
     row.Qema1 = details[0].Qema;
     row.dQ12 = flip * (details[0].Q - details[1].Q);
-    const float gap = flip * (details[0].Qmm - details[0].Q);
 
     // JSD reference: previous checkin's top5 (filtered to this checkin's
     // top5 keys, renormalized), or normalized priors over ALL children on
@@ -1827,9 +1836,17 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
         if (t1 != 0 || params_.es_record_all) t2 = tier2_check(rsc, details);
     }
     const bool rules_pass = (t1 == 0 || t2 == 0);
-    const bool gap_veto = rules_pass && params_.qmm_gap_block_on_
-                          && gap < -params_.qmm_gap_block;
     const std::string reason = !rules_pass ? "" : (t1 == 0 ? "tier1" : "tier2");
+
+    // a stop here plays the leader; qmm_gap_block checks it
+    std::string pick;
+    bool gap_veto = false;
+    if (rules_pass) {
+        const ChildDetail& pd = details[0];
+        pick = pd.uci;
+        const float qmm_gap = flip * (pd.Qmm - pd.Q);
+        gap_veto = params_.qmm_gap_block_on_ && qmm_gap < -params_.qmm_gap_block;
+    }
 
     if (params_.es_record_all) {
         CheckinSnapshot s = take_snapshot(sims_done, rsc, details);
@@ -1840,6 +1857,7 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
         s.tier2_fail = t2;
         s.would_stop = rules_pass && !gap_veto;
         s.reason = reason;
+        s.pick = pick;
         s.gap_veto = gap_veto;
         es_snapshots_.push_back(std::move(s));
     }
@@ -1848,7 +1866,7 @@ void MCTSTree::evaluate_early_stop(int sims_done) {
     if (gap_veto) {
         if (!gap_block_.sims) {
             gap_block_.sims = sims_done;
-            gap_block_.leader = details[0].uci;
+            gap_block_.leader = pick;
         }
         return;
     }
@@ -1902,9 +1920,11 @@ CheckinSnapshot MCTSTree::take_snapshot(
     }
 
     if (!s.children.empty())
-        s.pv1 = principal_variation(kSnapshotPvLen, s.children[0].uci);
+        s.pv1_len = static_cast<int>(
+            principal_variation(kSnapshotPvMax, s.children[0].uci).size());
     if (s.children.size() > 1)
-        s.pv2 = principal_variation(kSnapshotPvLen, s.children[1].uci);
+        s.pv2_len = static_cast<int>(
+            principal_variation(kSnapshotPvMax, s.children[1].uci).size());
     return s;
 }
 

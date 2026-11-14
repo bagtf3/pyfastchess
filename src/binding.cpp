@@ -425,7 +425,6 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("boosted_N",      &ChildDetail::boosted_N)
           .def_readonly("Qmm",            &ChildDetail::Qmm)
           .def_readonly("forced_N",       &ChildDetail::forced_N)
-          .def_readonly("Qdema",          &ChildDetail::Qdema)
           .def_readonly("n_done",         &ChildDetail::n_done)
           .def_readonly("Q_eff",          &ChildDetail::Q_eff);
 
@@ -456,6 +455,7 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("tier2_fail",   &CheckinSnapshot::tier2_fail)
           .def_readonly("would_stop",   &CheckinSnapshot::would_stop)
           .def_readonly("reason",       &CheckinSnapshot::reason)
+          .def_readonly("pick",         &CheckinSnapshot::pick)
           .def_readonly("gap_veto",     &CheckinSnapshot::gap_veto)
           .def_readonly("rsc_argmax",   &CheckinSnapshot::rsc_argmax)
           .def_readonly("root_Q",       &CheckinSnapshot::root_Q)
@@ -467,8 +467,8 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("max_depth",    &CheckinSnapshot::max_depth)
           .def_readonly("children",     &CheckinSnapshot::children)
           .def_readonly("rcs",          &CheckinSnapshot::rcs)
-          .def_readonly("pv1",          &CheckinSnapshot::pv1)
-          .def_readonly("pv2",          &CheckinSnapshot::pv2);
+          .def_readonly("pv1_len",      &CheckinSnapshot::pv1_len)
+          .def_readonly("pv2_len",      &CheckinSnapshot::pv2_len);
 
      py::class_<EsCheckinRow>(m, "EsCheckinRow")
           .def_readonly("sims",      &EsCheckinRow::sims)

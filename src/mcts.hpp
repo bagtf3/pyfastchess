@@ -98,7 +98,6 @@ struct CollectResults {
     X(float, tempscale_trigger_q,      -2.0f)                               \
     X(float, qema_span,                40.0f)                               \
     X(float, qdelta_span,              100.0f)                              \
-    X(float, qdema_span,               100.0f)                              \
     X(int,   recent_visits_span,       400)                                 \
     X(int,   sharp_lo,                 100)                                 \
     X(int,   sharp_hi,                 250)                                 \
@@ -168,7 +167,6 @@ struct ChildDetail {
     int   boosted_N = 0;   // visits the sharp boost decided
     float Qmm = 0.0f;      // minimax value (white-POV); the mean until Qmm is set
     int   forced_N = 0;    // visits a Qmm new-best force decided
-    float Qdema = 0.0f;    // EMA of the signed backup delta, STM-POV
     int   n_done = 0;      // completed backups
     float Q_eff = 0.0f;    // Q after contempt (white-POV)
 };
@@ -224,6 +222,7 @@ struct CheckinSnapshot {
     int tier2_fail = -1;
     bool would_stop = false;
     std::string reason;           // "tier1", "tier2" or ""
+    std::string pick;             // the move a stop here plays, when the rules pass
     bool gap_veto = false;        // a would-stop vetoed by qmm_gap_block
     std::string rsc_argmax;
 
@@ -234,7 +233,7 @@ struct CheckinSnapshot {
 
     std::vector<ChildDetail> children;   // visited root children, by N
     std::vector<float> rcs;              // RSC score per child, NaN if none
-    std::vector<PVItem> pv1, pv2;        // from the top-2 root children
+    int pv1_len = 0, pv2_len = 0;        // PV plies from the top-2 root children
 };
 
 // Forward decl
@@ -266,7 +265,6 @@ struct MCTSNode {
     float Q_eff  = 0.0f;      // Q with contempt applied (white-POV); used in PUCT selection
     float Qema  = 0.0f;       // EMA of Q
     float Qdelta_sign = 0.0f; // sign of last few deltas
-    float Qdema = 0.0f;       // EMA of the signed backup delta (v - Q_pre), STM-POV
 
     // completed backups; unlike N, never counts in-flight descents
     int n_done = 0;
@@ -521,7 +519,6 @@ private:
     // EMA alpha / decay from the *_span params, set by apply_params
     float qema_a_ = 0.0f, qema_d_ = 1.0f;
     float qdelta_a_ = 0.0f, qdelta_d_ = 1.0f;
-    float qdema_a_ = 0.0f, qdema_d_ = 1.0f;
 
     // Tiered early-stop state (per-instance, reset each move by
     // reset_early_stop -- called from Python's advance()/reset_for_new_move())
@@ -534,7 +531,7 @@ private:
     std::vector<EsCheckinRow> es_debug_rows_;  // uncapped, full-move history
 
     // es_record_all collection, reset with the early-stop state each move
-    static constexpr int kSnapshotPvLen = 16;
+    static constexpr int kSnapshotPvMax = 64;
     std::vector<CheckinSnapshot> es_snapshots_;
     uint64_t tot_new_ = 0, tot_cached_ = 0, tot_terminal_ = 0, tot_blocked_ = 0;
     std::chrono::steady_clock::time_point move_start_ = std::chrono::steady_clock::now();
