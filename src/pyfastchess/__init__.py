@@ -25,6 +25,13 @@ priors_cache_clear = _core.priors_cache_clear
 terminal_value_white_pov = _core.terminal_value_white_pov
 build_sometimes_legal_mask = _core.build_sometimes_legal_mask
 
+# search-controller root features
+BOARD_FEATURE_NAMES = _core.BOARD_FEATURE_NAMES
+NN_FEATURE_NAMES = _core.NN_FEATURE_NAMES
+CHECK_IN_FEATURE_NAMES = _core.CHECK_IN_FEATURE_NAMES
+search_context_features_for = _core.search_context_features_for
+bench_search_context_features = _core.bench_search_context_features
+
 
 def lc0_features_float(board):
     """Return board.lc0_features() as float32 (112, 8, 8) with rule50 scaled by /99.0."""

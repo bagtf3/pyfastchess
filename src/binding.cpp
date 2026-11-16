@@ -35,6 +35,13 @@ static py::array_t<uint8_t> board_lc0_features_py(const backend::Board& b) {
     return arr;
 }
 
+template <size_t N>
+static py::array_t<float> float_array(const std::array<float, N>& a) {
+    py::array_t<float> out(N);
+    std::memcpy(out.mutable_data(), a.data(), N * sizeof(float));
+    return out;
+}
+
 // wrapper: board_to_64_tokens -> returns np.int16 array (64,)
 static py::array_t<int16_t> board_to_64_tokens_py(const backend::Board& b) {
     auto arr = backend::board_to_64_tokens(b); // std::array<int16_t,64>
@@ -360,6 +367,14 @@ PYBIND11_MODULE(_core, m) {
                "Return (8,8,14*num_frames) uint8 array stacking current + previous positions.\n"
                "Earlier frames are zero if not enough history is available.")
 
+          .def("board_features", [](const backend::Board& b, bool scaled) {
+               auto f = backend::board_features(b);
+               if (scaled) backend::scale_board_features(f);
+               return float_array(f);
+          }, py::arg("scaled") = false,
+             "STM-POV counts (float32), named by BOARD_FEATURE_NAMES; scaled\n"
+             "gives the controller-input form (divided and clipped).")
+
           .def("encode_64_tokens", &board_to_64_tokens_py,
                "Return a (64,) int16 NumPy array of token ids (STM-made-white canonical).\n"
                "This is the 1D token encoding alternative to stacked_planes and takes no arguments.")
@@ -498,6 +513,8 @@ PYBIND11_MODULE(_core, m) {
           .def_property_readonly("p_win",  [](const MCTSNode& n){ return n.p_win; })
           .def_property_readonly("p_draw", [](const MCTSNode& n){ return n.p_draw; })
           .def_property_readonly("p_loss", [](const MCTSNode& n){ return n.p_loss; })
+          // completed backups: the divisor for p_win / p_draw / p_loss and W
+          .def_property_readonly("n_done", [](const MCTSNode& n){ return n.n_done; })
           .def_property_readonly("W",      [](const MCTSNode& n){ return n.W; })
           .def_property_readonly("Q",      [](const MCTSNode& n){ return n.Q; })
           .def_property_readonly("Q_eff",  [](const MCTSNode& n){ return n.Q_eff; })
@@ -536,6 +553,13 @@ PYBIND11_MODULE(_core, m) {
                }
                return 0.0f;
           }, py::arg("move_uci"))
+
+          .def("search_context_features", [](MCTSNode& n) {
+               if (!n.children_have_priors)
+                    throw std::runtime_error("search_context_features: node has no priors");
+               return float_array(n.search_context_features());
+          }, "Scaled controller input (float32), named NN_FEATURE_NAMES +\n"
+             "BOARD_FEATURE_NAMES, read from this node's WDL and children.")
 
           .def("priors", [](const MCTSNode& n){
                py::dict out;
@@ -715,6 +739,15 @@ PYBIND11_MODULE(_core, m) {
           .def("root", [](MCTSTree& t){
                return t.root(); }, py::return_value_policy::reference_internal)
 
+          .def("search_check_in_features", [](MCTSTree& t) {
+               return float_array(t.search_check_in_features());
+          }, "Controller input for this check-in (float32[64], CHECK_IN_FEATURE_NAMES);\n"
+             "advances the per-move leader tracking and visit snapshot.")
+
+          .def("bench_search_check_in_features", &MCTSTree::bench_search_check_in_features,
+               py::arg("reps") = 1000,
+               "Median ns of one check-in build plus snapshot; tracking unchanged.")
+
           .def_property_readonly("root_stm", [](const MCTSTree& t){
                const MCTSNode* r = t.root();
                return r ? r->board.side_to_move() : std::string("?");
@@ -883,6 +916,56 @@ PYBIND11_MODULE(_core, m) {
           });
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
+
+          m.attr("BOARD_FEATURE_NAMES") = std::vector<std::string>{
+               "hmc", "reps", "fullmove", "last_capture",
+               "legal", "captures", "checks", "pawn_pushes", "king_moves", "in_check",
+               "us_p", "us_n", "us_b", "us_r", "us_q",
+               "them_p", "them_n", "them_b", "them_r", "them_q",
+               "atk_us", "atk_them", "atk_both", "hanging_us", "hanging_them",
+               "attacked_mat_us", "attacked_mat_them",
+               "defended_mat_us", "defended_mat_them",
+               "king_ring_us", "king_ring_them",
+               "pawn_depth_us", "pawn_depth_them", "passed_us", "passed_them",
+               "pawn_tension"};
+
+          {
+               std::vector<std::string> names{"checkin", "root_w", "root_d", "root_l"};
+               const char* slot[] = {"share", "recency_share", "since_checkin", "q", "qema",
+                                     "qmm", "qds", "raw_prior", "prior_rank", "is_check",
+                                     "is_capture"};
+               for (int s = 1; s <= 4; ++s) {
+                    const std::string pre = "s" + std::to_string(s) + "_";
+                    if (s > 2) names.push_back(pre + "exists");
+                    for (const char* f : slot) names.push_back(pre + f);
+               }
+               for (const char* f : {"lead_run", "lead_q_gap2", "lead_q_gap_best",
+                                     "lead_q_qema", "lead_q_qmm", "lead_qema_gap_best",
+                                     "lead_visit_gap", "lead_changes", "lead_unique",
+                                     "visit_entropy", "eff_visited", "visited_frac",
+                                     "top3_share", "kl_visits_prior"})
+                    names.push_back(f);
+               m.attr("CHECK_IN_FEATURE_NAMES") = names;
+          }
+
+          m.attr("NN_FEATURE_NAMES") = std::vector<std::string>{
+               "w", "d", "l", "settled", "eff_moves", "policy_entropy",
+               "prior_1", "prior_2", "prior_3", "prior_4", "prior_5", "tactical_mass"};
+
+          m.def("search_context_features_for", [](const backend::Board& b,
+                                        std::array<float, 3> wdl_white_pov,
+                                        const std::map<std::string, float>& raw_priors) {
+               std::vector<std::pair<uint16_t, float>> priors;
+               for (const auto& [uci, p] : raw_priors)
+                    priors.emplace_back(b.packed_from_uci(uci), p);
+               const WDL wdl{wdl_white_pov[0], wdl_white_pov[1], wdl_white_pov[2]};
+               return float_array(make_expanded_node(b, wdl, priors)->search_context_features());
+          }, py::arg("board"), py::arg("wdl_white_pov"), py::arg("raw_priors"),
+             "search_context_features of a root expanded with these {uci: raw prior}.");
+
+          m.def("bench_search_context_features", &bench_search_context_features,
+               py::arg("boards"), py::arg("reps") = 200,
+               "Median ns per root for each stage, timed in C++.");
 
           m.def("build_sometimes_legal_mask", []() {
                auto v = backend::build_sometimes_legal_mask();

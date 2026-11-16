@@ -239,6 +239,20 @@ struct CheckinSnapshot {
 // Forward decl
 class MCTSTree;
 
+// Search-controller input: value (W, D, L, 1 - normed WDL entropy) and
+// policy (effective move count, normed policy entropy, top-5 raw priors,
+// tactical prior mass) from the root's NN eval, then the scaled
+// backend::BoardFeatures.
+constexpr int NUM_NN_FEATURES = 12;
+constexpr int NUM_SEARCH_CONTEXT_FEATURES = NUM_NN_FEATURES + backend::NUM_BOARD_FEATURES;
+using SearchContextFeatures = std::array<float, NUM_SEARCH_CONTEXT_FEATURES>;
+
+// Search-controller input at each check-in: check-in number, root W/D/L, a
+// bundle per top-4-by-visits root child (slots 3-4 lead with an exists flag),
+// leader stats and the root visit distribution. STM-POV throughout.
+constexpr int NUM_CHECK_IN_FEATURES = 64;
+using CheckInFeatures = std::array<float, NUM_CHECK_IN_FEATURES>;
+
 struct MCTSNode {
 
     // tree links
@@ -261,7 +275,7 @@ struct MCTSNode {
     float p_draw = 0.0f;      // cumulative sum of draw probs backpropped through this node
     float p_loss = 0.0f;      // cumulative sum of loss probs backpropped through this node
     float W      = 0.0f;      // cumulative vscaled (win-loss); terminals at full power, NN compressed
-    float Q      = 0.0f;      // W / N, recomputed each backprop
+    float Q      = 0.0f;      // W / n_done, completed-backup mean; N includes pending descents
     float Q_eff  = 0.0f;      // Q with contempt applied (white-POV); used in PUCT selection
     float Qema  = 0.0f;       // EMA of Q
     float Qdelta_sign = 0.0f; // sign of last few deltas
@@ -376,6 +390,13 @@ struct MCTSNode {
     // first time it enters the sharp window.
     void tag_sharp_children();
 
+    // Controller input with this node as the search root, built on first
+    // call and cached. Needs the node expanded with priors; tags the
+    // children's sharp flags if not yet done.
+    const SearchContextFeatures& search_context_features();
+    // cleared when the node becomes the root
+    std::unique_ptr<SearchContextFeatures> search_context_cache;
+
     // safe, convenient accessors for the atomic visit counter
     int visit_count() const noexcept {
         return N.load(std::memory_order_relaxed);
@@ -484,6 +505,12 @@ public:
     const std::vector<CheckinSnapshot>& gather_stop_stats();
     std::optional<CheckinSnapshot> latest_checkin() const;
 
+    // Controller input for this check-in; advances the leader tracking and
+    // the root-child visit snapshot. Needs the root expanded with priors.
+    CheckInFeatures search_check_in_features();
+    // Median ns of one check-in build plus snapshot, tracking left unchanged.
+    double bench_search_check_in_features(int reps);
+
     struct NNResult {
         float value = 0.0f;
         WDL wdl{};
@@ -533,6 +560,28 @@ private:
     // es_record_all collection, reset with the early-stop state each move
     static constexpr int kSnapshotPvMax = 64;
     std::vector<CheckinSnapshot> es_snapshots_;
+
+    // Search-controller tracking across this move's check-ins, reset with
+    // the early-stop state.
+    struct ControllerTrack {
+        int checkins = 0;
+        int last_root_n = 0;                                 // root visits, last check-in
+        uint16_t leader = 0;
+        int leader_run = 0;
+        int leader_changes = 0;
+        std::vector<uint16_t> leaders;                       // unique, at check-ins
+        std::vector<std::pair<uint16_t, int>> last_visits;   // root children, last check-in
+    };
+    // What one check-in would do to ControllerTrack.
+    struct LeaderStep {
+        uint16_t leader = 0;
+        int run = 0;
+        int changes = 0;
+        bool is_new = false;
+    };
+    ControllerTrack ctrl_;
+    CheckInFeatures build_check_in_features(LeaderStep& step) const;
+    void snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const;
     uint64_t tot_new_ = 0, tot_cached_ = 0, tot_terminal_ = 0, tot_blocked_ = 0;
     std::chrono::steady_clock::time_point move_start_ = std::chrono::steady_clock::now();
     CheckinSnapshot take_snapshot(
@@ -595,3 +644,13 @@ private:
 
 };
 
+// A node expanded the way a search root holds it: one child per
+// (packed move, raw prior) pair and the NN WDL. For tests and benchmarks.
+std::unique_ptr<MCTSNode> make_expanded_node(
+    const backend::Board& b, const WDL& wdl_white_pov,
+    const std::vector<std::pair<uint16_t, float>>& raw_priors);
+
+// Median ns per root for movegen, board_features with its own movegen, and
+// search_context_features (sharp flags cleared each call), over random-prior roots.
+std::vector<std::pair<std::string, double>>
+bench_search_context_features(const std::vector<backend::Board>& boards, int reps);

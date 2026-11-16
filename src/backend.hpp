@@ -190,6 +190,11 @@ public:
     std::vector<int> attackers_list(const std::string& color, int square) const;
     // expose raw chess board if you want direct access:
     const chess::Board& raw_board() const { return board_; }
+    // empty when no move has been pushed or history was cleared
+    std::optional<chess::Move> last_move() const {
+        if (history_.empty()) return std::nullopt;
+        return history_.back();
+    }
 
 private:
     float mate_value_white_pov() const noexcept;
@@ -205,6 +210,43 @@ private:
 // Deepest frame count any encoder unmakes back through (the 8-frame lc0 stack
 // at backend.cpp:1010 does 7 unmakes), plus one.
 constexpr size_t HISTORY_FLOOR = 9;
+
+// Search-controller root features, STM-POV, raw counts (unscaled).
+enum BoardFeature : int {
+    // game state
+    BF_HMC, BF_REPS, BF_FULLMOVE, BF_LAST_CAPTURE,
+    // mobility
+    BF_LEGAL, BF_CAPTURES, BF_CHECKS, BF_PAWN_PUSHES, BF_KING_MOVES, BF_IN_CHECK,
+    // material
+    BF_US_P, BF_US_N, BF_US_B, BF_US_R, BF_US_Q,
+    BF_THEM_P, BF_THEM_N, BF_THEM_B, BF_THEM_R, BF_THEM_Q,
+    // control
+    BF_ATK_US, BF_ATK_THEM, BF_ATK_BOTH, BF_HANGING_US, BF_HANGING_THEM,
+    BF_ATTACKED_MAT_US, BF_ATTACKED_MAT_THEM, BF_DEFENDED_MAT_US, BF_DEFENDED_MAT_THEM,
+    // king safety
+    BF_KING_RING_US, BF_KING_RING_THEM,
+    // pawns
+    BF_PAWN_DEPTH_US, BF_PAWN_DEPTH_THEM, BF_PASSED_US, BF_PASSED_THEM, BF_PAWN_TENSION,
+    NUM_BOARD_FEATURES
+};
+using BoardFeatures = std::array<float, NUM_BOARD_FEATURES>;
+
+// Upper clip on scaled controller features with no natural bound, so no rare
+// position can dominate the input.
+constexpr float FEATURE_CLIP = 2.0f;
+
+// The move-list slots of BoardFeatures, counted by whoever holds the moves.
+struct MoveCounts {
+    int legal = 0, captures = 0, checks = 0, pawn_pushes = 0, king_moves = 0;
+    int en_passant = 0;   // legal en passant captures, added into pawn tension
+};
+
+// Raw features; the move-list slots come from `mc`.
+BoardFeatures board_features(const Board& b, const MoveCounts& mc);
+// Generates the legal moves and counts them (givesCheck per move).
+BoardFeatures board_features(const Board& b);
+// Divide each feature by its fixed scale, into about 0..1, then clip.
+void scale_board_features(BoardFeatures& f);
 
 // Normalized: -1 (white losing), 0 (draw), +1 (white winning).
 std::optional<float> terminal_value_white_pov(const Board& b) noexcept;

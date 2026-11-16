@@ -1278,4 +1278,199 @@ std::vector<int16_t> board_to_history_tokens(const Board& b, int K) {
     return out;
 }
 
+namespace {
+
+using chess::Bitboard;
+using chess::Color;
+using chess::PieceType;
+
+template <Color::underlying c>
+Bitboard attack_map(const chess::Board& bd) {
+    const Bitboard occ = bd.occ();
+    const Bitboard queens = bd.pieces(PieceType::QUEEN, c);
+    const Bitboard pawns = bd.pieces(PieceType::PAWN, c);
+    Bitboard knights = bd.pieces(PieceType::KNIGHT, c);
+    Bitboard diag = bd.pieces(PieceType::BISHOP, c) | queens;
+    Bitboard orth = bd.pieces(PieceType::ROOK, c) | queens;
+    Bitboard seen = chess::attacks::pawnLeftAttacks<c>(pawns)
+                  | chess::attacks::pawnRightAttacks<c>(pawns);
+    while (knights) seen |= chess::attacks::knight(knights.pop());
+    while (diag) seen |= chess::attacks::bishop(diag.pop(), occ);
+    while (orth) seen |= chess::attacks::rook(orth.pop(), occ);
+    return seen | chess::attacks::king(bd.kingSq(c));
+}
+
+// [color][square]: files f-1..f+1 on every rank ahead of the pawn
+struct PassedMasks {
+    std::uint64_t m[2][64]{};
+    PassedMasks() {
+        for (int sq = 0; sq < 64; ++sq) {
+            const int f = sq & 7, r = sq >> 3;
+            for (int rr = 0; rr < 8; ++rr)
+                for (int ff = std::max(0, f - 1); ff <= std::min(7, f + 1); ++ff) {
+                    const std::uint64_t bit = 1ull << (rr * 8 + ff);
+                    if (rr > r) m[0][sq] |= bit;
+                    if (rr < r) m[1][sq] |= bit;
+                }
+        }
+    }
+};
+const PassedMasks PASSED;
+
+// color: 0 white, 1 black
+int passed_count(Bitboard pawns, Bitboard enemy_pawns, int color) {
+    int n = 0;
+    while (pawns) {
+        const int sq = pawns.pop();
+        n += (PASSED.m[color][sq] & enemy_pawns.getBits()) == 0;
+    }
+    return n;
+}
+
+// mean ranks advanced from the start rank, 0 with no pawns
+float pawn_depth(Bitboard pawns, bool white) {
+    const int n = pawns.count();
+    if (!n) return 0.0f;
+    int total = 0;
+    for (int rel = 2; rel < 7; ++rel) {
+        const int rank = white ? rel : 7 - rel;
+        total += (rel - 1) * (pawns & Bitboard(0xffull << (8 * rank))).count();
+    }
+    return static_cast<float>(total) / n;
+}
+
+// our-pawn-attacks-their-pawn pairs; legal en passant captures are added
+// from the move counts
+template <Color::underlying c>
+int pawn_tension(const chess::Board& bd) {
+    const Bitboard ours = bd.pieces(PieceType::PAWN, c);
+    const Bitboard theirs = bd.pieces(PieceType::PAWN, ~Color(c));
+    return (chess::attacks::pawnLeftAttacks<c>(ours) & theirs).count()
+         + (chess::attacks::pawnRightAttacks<c>(ours) & theirs).count();
+}
+
+float ring_fraction(Bitboard ring, Bitboard enemy_attacks) {
+    return static_cast<float>((ring & enemy_attacks).count()) / ring.count();
+}
+
+MoveCounts count_moves(const chess::Board& bd, const chess::Movelist& moves) {
+    const chess::Square ksq = bd.kingSq(bd.sideToMove());
+    MoveCounts mc;
+    mc.legal = moves.size();
+    for (const chess::Move m : moves) {
+        const bool capture = bd.isCapture(m);
+        mc.captures += capture;
+        mc.checks += bd.givesCheck(m) != chess::CheckType::NO_CHECK;
+        mc.pawn_pushes += !capture && bd.at<PieceType>(m.from()) == PieceType::PAWN;
+        mc.king_moves += m.from() == ksq;
+        mc.en_passant += m.typeOf() == chess::Move::ENPASSANT;
+    }
+    return mc;
+}
+
+void state_part(const Board& b, BoardFeatures& f) {
+    const chess::Board& bd = b.raw_board();
+    f[BF_IN_CHECK] = bd.inCheck();
+    f[BF_HMC] = static_cast<float>(bd.halfMoveClock());
+    f[BF_REPS] = static_cast<float>(bd.countRepetitions());
+    f[BF_FULLMOVE] = static_cast<float>(bd.fullMoveNumber());
+    // a capture resets the clock; a pawn move captures only when it leaves its file
+    bool last_capture = false;
+    if (const auto m = b.last_move(); m && bd.halfMoveClock() == 0) {
+        const bool pawn = m->typeOf() == chess::Move::PROMOTION
+                       || bd.at<PieceType>(m->to()) == PieceType::PAWN;
+        last_capture = !pawn || m->from().file() != m->to().file();
+    }
+    f[BF_LAST_CAPTURE] = last_capture;
+}
+
+void bitboard_part(const chess::Board& bd, BoardFeatures& f) {
+    const Color us = bd.sideToMove(), them = ~us;
+    const bool white = us == Color::WHITE;
+    static constexpr PieceType TYPES[5] = {PieceType::PAWN, PieceType::KNIGHT,
+        PieceType::BISHOP, PieceType::ROOK, PieceType::QUEEN};
+    for (int i = 0; i < 5; ++i) {
+        f[BF_US_P + i] = static_cast<float>(bd.pieces(TYPES[i], us).count());
+        f[BF_THEM_P + i] = static_cast<float>(bd.pieces(TYPES[i], them).count());
+    }
+
+    const Bitboard white_atk = attack_map<Color::underlying::WHITE>(bd);
+    const Bitboard black_atk = attack_map<Color::underlying::BLACK>(bd);
+    const Bitboard atk_us = white ? white_atk : black_atk;
+    const Bitboard atk_them = white ? black_atk : white_atk;
+    f[BF_ATK_US] = static_cast<float>(atk_us.count());
+    f[BF_ATK_THEM] = static_cast<float>(atk_them.count());
+    f[BF_ATK_BOTH] = static_cast<float>((atk_us & atk_them).count());
+
+    const Bitboard kings = bd.pieces(PieceType::KING);
+    const Bitboard ours = bd.us(us) & ~kings, theirs = bd.us(them) & ~kings;
+    f[BF_HANGING_US] = static_cast<float>((ours & atk_them & ~atk_us).count());
+    f[BF_HANGING_THEM] = static_cast<float>((theirs & atk_us & ~atk_them).count());
+
+    const Bitboard pawns_us = bd.pieces(PieceType::PAWN, us);
+    const Bitboard pawns_them = bd.pieces(PieceType::PAWN, them);
+    f[BF_PAWN_DEPTH_US] = pawn_depth(pawns_us, white);
+    f[BF_PAWN_DEPTH_THEM] = pawn_depth(pawns_them, !white);
+    f[BF_PASSED_US] = static_cast<float>(passed_count(pawns_us, pawns_them, !white));
+    f[BF_PASSED_THEM] = static_cast<float>(passed_count(pawns_them, pawns_us, white));
+    f[BF_PAWN_TENSION] = static_cast<float>(
+        white ? pawn_tension<Color::underlying::WHITE>(bd)
+              : pawn_tension<Color::underlying::BLACK>(bd));
+
+    f[BF_KING_RING_US] = ring_fraction(chess::attacks::king(bd.kingSq(us)), atk_them);
+    f[BF_KING_RING_THEM] = ring_fraction(chess::attacks::king(bd.kingSq(them)), atk_us);
+
+    static constexpr int VALUES[5] = {1, 3, 3, 5, 9};
+    int att_us = 0, att_them = 0, def_us = 0, def_them = 0;
+    for (int i = 0; i < 5; ++i) {
+        const Bitboard mine = bd.pieces(TYPES[i], us);
+        const Bitboard yours = bd.pieces(TYPES[i], them);
+        att_us += VALUES[i] * (mine & atk_them).count();
+        att_them += VALUES[i] * (yours & atk_us).count();
+        def_us += VALUES[i] * (mine & atk_us).count();
+        def_them += VALUES[i] * (yours & atk_them).count();
+    }
+    f[BF_ATTACKED_MAT_US] = static_cast<float>(att_us);
+    f[BF_ATTACKED_MAT_THEM] = static_cast<float>(att_them);
+    f[BF_DEFENDED_MAT_US] = static_cast<float>(def_us);
+    f[BF_DEFENDED_MAT_THEM] = static_cast<float>(def_them);
+}
+
+// divisor per board feature, putting the selfplay p99 at about 0.5..1
+constexpr float BOARD_SCALE[NUM_BOARD_FEATURES] = {
+    50, 1, 100, 1,
+    64, 8, 8, 16, 8, 1,
+    8, 2, 2, 2, 1,
+    8, 2, 2, 2, 1,
+    48, 48, 32, 4, 4, 20, 20, 39, 39,
+    1, 1,
+    4, 4, 4, 4, 4,
+};
+
+} // namespace
+
+BoardFeatures board_features(const Board& b, const MoveCounts& mc) {
+    BoardFeatures f{};
+    f[BF_LEGAL] = static_cast<float>(mc.legal);
+    f[BF_CAPTURES] = static_cast<float>(mc.captures);
+    f[BF_CHECKS] = static_cast<float>(mc.checks);
+    f[BF_PAWN_PUSHES] = static_cast<float>(mc.pawn_pushes);
+    f[BF_KING_MOVES] = static_cast<float>(mc.king_moves);
+    state_part(b, f);
+    bitboard_part(b.raw_board(), f);
+    f[BF_PAWN_TENSION] += static_cast<float>(mc.en_passant);
+    return f;
+}
+
+BoardFeatures board_features(const Board& b) {
+    chess::Movelist moves;
+    chess::movegen::legalmoves(moves, b.raw_board());
+    return board_features(b, count_moves(b.raw_board(), moves));
+}
+
+void scale_board_features(BoardFeatures& f) {
+    for (int i = 0; i < NUM_BOARD_FEATURES; ++i)
+        f[i] = std::min(f[i] / BOARD_SCALE[i], FEATURE_CLIP);
+}
+
 } // namespace backend

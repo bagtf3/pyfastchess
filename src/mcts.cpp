@@ -173,7 +173,9 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, CollectCounts* 
         if (do_prune && have_seen_any && tested > 4) {
             prune_below = static_cast<float>(max_visits) - budget_slack;
 
-            if (static_cast<float>(unseen_visits) < prune_below) {
+            // The break skips this child too; include it in the visit bound.
+            const int current_and_remaining = n_int + unseen_visits;
+            if (static_cast<float>(current_and_remaining) < prune_below) {
                 // child i is not evaluated either, so it counts as pruned
                 cc->count_pruned += cap_sz - i;
                 break;
@@ -188,7 +190,8 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, CollectCounts* 
         ++cc->count_puct;
 
         const float prior = ce.prior;
-        const float q = ch ? (pov_sign * ch->Q_eff) : (parent_q - p.fpu_reduction);
+        const float q = (ch && ch->n_done > 0) ? (pov_sign * ch->Q_eff)
+            : (parent_q - p.fpu_reduction);
         const float u = u_scale * prior / (1.0f + n);
         float score = q + u;
 
@@ -249,6 +252,62 @@ void MCTSNode::tag_sharp_children() {
                    static_cast<uint8_t>(b.givesCheck(m) != chess::CheckType::NO_CHECK);
     }
     sharp_tagged = true;
+}
+
+const SearchContextFeatures& MCTSNode::search_context_features() {
+    if (search_context_cache) return *search_context_cache;
+    if (!sharp_tagged) tag_sharp_children();
+    const chess::Board& bd = board.raw_board();
+    const chess::Square ksq = bd.kingSq(bd.sideToMove());
+
+    backend::MoveCounts mc;
+    mc.legal = static_cast<int>(ordered_children.size());
+    float sq = 0.0f, h = 0.0f, tactical = 0.0f;
+    float top[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (const auto& ce : ordered_children) {
+        const chess::Move m(ce.packed_move);
+        const bool capture = bd.isCapture(m);
+        mc.captures += capture;
+        mc.checks += ce.sharp - capture;
+        mc.pawn_pushes += !capture
+            && bd.at<chess::PieceType>(m.from()) == chess::PieceType::PAWN;
+        mc.king_moves += m.from() == ksq;
+        mc.en_passant += m.typeOf() == chess::Move::ENPASSANT;
+
+        const float p = ce.raw_prior;
+        sq += p * p;
+        if (p > 0.0f) h -= p * std::log(p);
+        if (ce.sharp) tactical += p;
+        if (p > top[4]) {
+            int j = 4;
+            for (; j > 0 && p > top[j - 1]; --j) top[j] = top[j - 1];
+            top[j] = p;
+        }
+    }
+
+    auto out = std::make_unique<SearchContextFeatures>();
+    SearchContextFeatures& f = *out;
+    const bool white = board.white_to_move();
+    const float w = white ? value.win : value.loss;
+    const float d = value.draw;
+    const float l = white ? value.loss : value.win;
+    float wdl_h = 0.0f;
+    for (const float x : {w, d, l})
+        if (x > 0.0f) wdl_h -= x * std::log(x);
+    f[0] = w;
+    f[1] = d;
+    f[2] = l;
+    f[3] = 1.0f - wdl_h / std::log(3.0f);
+    f[4] = sq > 0.0f ? std::min(1.0f / sq / 64.0f, backend::FEATURE_CLIP) : 0.0f;
+    f[5] = mc.legal > 1 ? h / std::log(static_cast<float>(mc.legal)) : 0.0f;
+    for (int i = 0; i < 5; ++i) f[6 + i] = top[i];
+    f[11] = tactical;
+
+    backend::BoardFeatures bf = backend::board_features(board, mc);
+    backend::scale_board_features(bf);
+    std::copy(bf.begin(), bf.end(), f.begin() + NUM_NN_FEATURES);
+    search_context_cache = std::move(out);
+    return *search_context_cache;
 }
 
 // ------------------------- MCTSTree -------------------------
@@ -757,8 +816,8 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
         n->p_loss += wdl.loss;
         n->W      += v_scalar;
         ++n->n_done;
-        const int nv = n->visit_count();
-        n->Q = (nv > 0) ? (n->W / static_cast<float>(nv)) : 0.0f;
+        // Pending descents affect U through N, but do not dilute the value mean.
+        n->Q = n->W / static_cast<float>(n->n_done);
         if (prev) {
             const uint16_t old_owner = n->Qmm_is_set ? n->Qmm_best_packed : 0;
             qmm_update(n, prev, qmm_gate_visits(), params_.qmm_min_visits);
@@ -986,11 +1045,11 @@ void MCTSTree::add_root_dirichlet_noise(float eps, float alpha) {
 }
 
 float MCTSTree::contempt_q_eff(const MCTSNode* n) const {
-    const int nv = n->visit_count();
+    const int completed = n->n_done;
     // terminals included: decisive ones carry no draw mass, so only terminal
     // draws (repetition, stalemate, 50-move) pick up the penalty
-    if (nv <= 0) return n->Q;
-    const float pd = n->p_draw / static_cast<float>(nv);
+    if (completed <= 0) return n->Q;
+    const float pd = n->p_draw / static_cast<float>(completed);
     return n->Q - contempt_dir_ * params_.contempt_fight_c * contempt_t_ * pd;
 }
 
@@ -1383,6 +1442,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
             filter_queues_for_new_root(new_root.get(), tree_epoch_);
 
             root_ = std::move(new_root);
+            root_->search_context_cache.reset();
             latch_contempt_nolock();
             refresh_contempt_nolock();
 
@@ -1432,7 +1492,7 @@ std::vector<std::pair<std::string, int>> MCTSTree::root_child_visits() const {
         int nvis = ch ? ch->visit_count() : 0;
         rows.emplace_back(mv, nvis);
     }
-    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b){
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b){
         return a.second > b.second;
     });
 
@@ -1493,7 +1553,8 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             cd.Qdelta_sign = ch->Qdelta_sign;
             cd.is_terminal = ch->is_terminal;
             cd.value = ch->value.win - ch->value.loss;
-            const float inv = (cd.N > 0) ? 1.0f / static_cast<float>(cd.N) : 0.0f;
+            // completed backups only; N also counts pending descents
+            const float inv = (ch->n_done > 0) ? 1.0f / static_cast<float>(ch->n_done) : 0.0f;
             cd.win  = ch->p_win  * inv;
             cd.draw = ch->p_draw * inv;
             cd.loss = ch->p_loss * inv;
@@ -1508,7 +1569,7 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
         out.push_back(std::move(cd));
     }
 
-    std::sort(out.begin(), out.end(),
+    std::stable_sort(out.begin(), out.end(),
               [](const ChildDetail& a, const ChildDetail& b) {
                   return a.N > b.N;
               });
@@ -1739,6 +1800,211 @@ void MCTSTree::reset_early_stop() {
     es_snapshots_.clear();
     tot_new_ = tot_cached_ = tot_terminal_ = tot_blocked_ = 0;
     move_start_ = std::chrono::steady_clock::now();
+    ctrl_ = ControllerTrack{};
+    ctrl_.last_root_n = root_ ? root_->visit_count() : 0;
+    snapshot_root_visits(ctrl_.last_visits);
+}
+
+namespace {
+// divisors for the check-in counts, and multipliers for the small leader
+// Q gaps, tuned on real-NN check-ins (search_controller_model.md)
+constexpr float CK_CHECKIN = 40.0f;
+constexpr float CK_PRIOR_RANK = 10.0f;
+constexpr float CK_LEADER_RUN = 25.0f;
+// check-in number and leader run grow with the search; their own clip
+// keeps a full range out to long searches
+constexpr float CK_COUNT_CLIP = 8.0f;
+constexpr float CK_LEADER_CHANGES = 5.0f;
+constexpr float CK_LEADER_UNIQUE = 4.0f;
+constexpr float CK_EFF_VISITED = 8.0f;
+constexpr float CK_KL = 3.0f;
+constexpr float CK_Q_GAP = 4.0f;
+constexpr float CK_Q_GAP2 = 2.0f;
+constexpr float CK_PRIOR_FLOOR = 1e-6f;
+}  // namespace
+
+void MCTSTree::snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const {
+    out.clear();
+    const MCTSNode* r = root_.get();
+    if (!r) return;
+    for (const auto& ce : r->ordered_children)
+        out.emplace_back(ce.packed_move, ce.child ? ce.child->visit_count() : 0);
+}
+
+CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
+    CheckInFeatures f{};
+    step = LeaderStep{};
+    const MCTSNode* r = root_.get();
+    if (!r || r->ordered_children.empty()) return f;
+    const auto& kids = r->ordered_children;
+    const int n = static_cast<int>(kids.size());
+    const chess::Board& bd = r->board.raw_board();
+    const bool white = r->board.white_to_move();
+    const float flip = white ? 1.0f : -1.0f;
+
+    int top[4] = {-1, -1, -1, -1};
+    int top_n[4] = {-1, -1, -1, -1};
+    long child_total = 0;
+    int visited = 0;
+    for (int i = 0; i < n; ++i) {
+        const int cn = kids[i].child ? kids[i].child->visit_count() : 0;
+        child_total += cn;
+        visited += cn > 0;
+        if (cn > top_n[3]) {
+            int j = 3;
+            for (; j > 0 && cn > top_n[j - 1]; --j) {
+                top[j] = top[j - 1];
+                top_n[j] = top_n[j - 1];
+            }
+            top[j] = i;
+            top_n[j] = cn;
+        }
+    }
+
+    f[0] = (ctrl_.checkins + 1) / CK_CHECKIN;
+    const float backed = r->p_win + r->p_draw + r->p_loss;
+    if (backed > 0.0f) {
+        f[1] = (white ? r->p_win : r->p_loss) / backed;
+        f[2] = r->p_draw / backed;
+        f[3] = (white ? r->p_loss : r->p_win) / backed;
+    }
+
+    const float root_n = static_cast<float>(std::max(1, r->visit_count()));
+    const int tick = r->visit_count() - 1;
+    const float per_gain = 1.0f / static_cast<float>(
+        std::max(1, r->visit_count() - ctrl_.last_root_n));
+    float share[4] = {}, q[4] = {}, qema[4] = {}, qmm[4] = {};
+    bool has_q[4] = {};
+    int base = 4;
+    for (int s = 0; s < 4; ++s) {
+        const int width = s < 2 ? 11 : 12;
+        if (top[s] < 0) { base += width; continue; }
+        float* o = &f[base];
+        if (s >= 2) *o++ = 1.0f;
+        const auto& ce = kids[top[s]];
+        const MCTSNode* c = ce.child.get();
+
+        int prev = 0;
+        for (const auto& [packed, visits] : ctrl_.last_visits)
+            if (packed == ce.packed_move) { prev = visits; break; }
+        int rank = 1;
+        for (const auto& other : kids) rank += other.raw_prior > ce.raw_prior;
+        const chess::Move m(ce.packed_move);
+        const bool capture = bd.isCapture(m);
+
+        share[s] = top_n[s] / root_n;
+        o[0] = share[s];
+        o[2] = (top_n[s] - prev) * per_gain;
+        if (c && c->n_done > 0) {
+            // below the gate, the plain mean, as root_child_details reports it
+            float qmm_white = 0.0f;
+            if (!qmm_cand(c, qmm_gate_visits(), qmm_white)) qmm_cand(c, 1, qmm_white);
+            // visit_share decays lazily; bring it to the current tick
+            const int idle = std::max(0, tick - c->last_visit);
+            has_q[s] = true;
+            // Same completed-backup mean used by PUCT.
+            q[s] = flip * c->Q;
+            qema[s] = flip * c->Qema;
+            qmm[s] = flip * qmm_white;
+            o[1] = c->visit_share * std::pow(c->vs_decay, static_cast<float>(idle));
+            o[3] = q[s];
+            o[4] = qema[s];
+            o[5] = qmm[s];
+            o[6] = c->Qdelta_sign;   // backup stores it in the root's STM POV
+        }
+        o[7] = ce.raw_prior;
+        o[8] = rank / CK_PRIOR_RANK;
+        o[9] = static_cast<float>(ce.sharp - capture);
+        o[10] = capture;
+        base += width;
+    }
+
+    step.leader = kids[top[0]].packed_move;
+    const bool same = ctrl_.checkins > 0 && step.leader == ctrl_.leader;
+    step.run = same ? ctrl_.leader_run + 1 : 1;
+    step.changes = ctrl_.leader_changes + (ctrl_.checkins > 0 && !same);
+    step.is_new = std::find(ctrl_.leaders.begin(), ctrl_.leaders.end(), step.leader)
+                  == ctrl_.leaders.end();
+    float best_q = q[0], best_qema = qema[0];
+    for (int s = 1; s < 4; ++s) {
+        if (!has_q[s]) continue;
+        best_q = std::max(best_q, q[s]);
+        best_qema = std::max(best_qema, qema[s]);
+    }
+    float* lead = &f[base];
+    lead[0] = step.run / CK_LEADER_RUN;
+    lead[1] = (q[0] - q[1]) * CK_Q_GAP2;
+    lead[2] = (q[0] - best_q) * CK_Q_GAP;
+    lead[3] = (q[0] - qema[0]) * CK_Q_GAP;
+    lead[4] = (q[0] - qmm[0]) * CK_Q_GAP;
+    lead[5] = (qema[0] - best_qema) * CK_Q_GAP;
+    lead[6] = share[0] - share[1];
+    lead[7] = step.changes / CK_LEADER_CHANGES;
+    lead[8] = (ctrl_.leaders.size() + step.is_new) / CK_LEADER_UNIQUE;
+
+    float* dist = lead + 9;
+    if (child_total > 0) {
+        const float inv_total = 1.0f / static_cast<float>(child_total);
+        float h = 0.0f, sq = 0.0f, kl = 0.0f;
+        for (const auto& ce : kids) {
+            const int cn = ce.child ? ce.child->visit_count() : 0;
+            if (cn <= 0) continue;
+            const float p = cn * inv_total;
+            const float lp = std::log(p);
+            h -= p * lp;
+            sq += p * p;
+            kl += p * (lp - std::log(std::max(ce.raw_prior, CK_PRIOR_FLOOR)));
+        }
+        dist[0] = visited > 1 ? h / std::log(static_cast<float>(visited)) : 0.0f;
+        dist[1] = 1.0f / sq / CK_EFF_VISITED;
+        dist[3] = share[0] + share[1] + share[2];
+        dist[4] = kl / CK_KL;
+    }
+    dist[2] = static_cast<float>(visited) / n;
+    for (float& x : f)
+        x = std::clamp(x, -backend::FEATURE_CLIP, backend::FEATURE_CLIP);
+    f[0] = std::min((ctrl_.checkins + 1) / CK_CHECKIN, CK_COUNT_CLIP);
+    lead[0] = std::min(step.run / CK_LEADER_RUN, CK_COUNT_CLIP);
+    return f;
+}
+
+CheckInFeatures MCTSTree::search_check_in_features() {
+    std::lock_guard<std::mutex> g(tree_mutex_);
+    MCTSNode* r = root_.get();
+    if (r && !r->sharp_tagged) r->tag_sharp_children();
+    LeaderStep step;
+    const CheckInFeatures f = build_check_in_features(step);
+    if (step.leader) {
+        ctrl_.leader = step.leader;
+        ctrl_.leader_run = step.run;
+        ctrl_.leader_changes = step.changes;
+        if (step.is_new) ctrl_.leaders.push_back(step.leader);
+    }
+    ctrl_.checkins += 1;
+    ctrl_.last_root_n = r ? r->visit_count() : 0;
+    snapshot_root_visits(ctrl_.last_visits);
+    return f;
+}
+
+double MCTSTree::bench_search_check_in_features(int reps) {
+    std::lock_guard<std::mutex> g(tree_mutex_);
+    MCTSNode* r = root_.get();
+    if (r && !r->sharp_tagged) r->tag_sharp_children();
+    std::vector<std::pair<uint16_t, int>> scratch;
+    std::vector<double> ns;
+    ns.reserve(reps);
+    volatile float sink = 0.0f;
+    for (int i = 0; i < reps; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        LeaderStep step;
+        const CheckInFeatures f = build_check_in_features(step);
+        snapshot_root_visits(scratch);
+        const auto t1 = std::chrono::steady_clock::now();
+        sink = sink + f[63] + static_cast<float>(scratch.size());
+        ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
+    }
+    std::nth_element(ns.begin(), ns.begin() + reps / 2, ns.end());
+    return ns[reps / 2];
 }
 
 namespace {
@@ -2102,4 +2368,81 @@ MCTSTree::NNResult MCTSTree::emulate_nn_result() const {
     }
 
     return result;
+}
+
+std::unique_ptr<MCTSNode> make_expanded_node(
+    const backend::Board& b, const WDL& wdl_white_pov,
+    const std::vector<std::pair<uint16_t, float>>& raw_priors) {
+    auto node = std::make_unique<MCTSNode>(b);
+    node->ordered_children.reserve(raw_priors.size());
+    for (const auto& [packed, p] : raw_priors)
+        node->ordered_children.emplace_back(0xFFFF, packed, p, p);
+    node->value = wdl_white_pov;
+    node->children_have_priors = true;
+    node->is_expanded = true;
+    return node;
+}
+
+std::vector<std::pair<std::string, double>>
+bench_search_context_features(const std::vector<backend::Board>& boards, int reps) {
+    const size_t n = boards.size();
+    std::mt19937 rng(0);
+    std::normal_distribution<float> normal(0.0f, 1.5f);
+    std::vector<std::unique_ptr<MCTSNode>> roots;
+    roots.reserve(n);
+    for (const auto& b : boards) {
+        chess::Movelist ml;
+        chess::movegen::legalmoves(ml, b.raw_board());
+        std::vector<std::pair<uint16_t, float>> priors;
+        float s = 0.0f;
+        for (const chess::Move m : ml) {
+            priors.emplace_back(m.move(), std::exp(normal(rng)));
+            s += priors.back().second;
+        }
+        for (auto& pr : priors) pr.second /= s;
+        float wdl[3];
+        s = 0.0f;
+        for (float& v : wdl) s += (v = std::exp(normal(rng)));
+        roots.push_back(make_expanded_node(b, {wdl[0] / s, wdl[1] / s, wdl[2] / s}, priors));
+    }
+
+    volatile float sink = 0.0f;
+    auto time_group = [&](auto&& fn) {
+        std::vector<double> per_root;
+        per_root.reserve(reps);
+        for (int r = 0; r < reps; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            float acc = 0.0f;
+            for (size_t i = 0; i < n; ++i) acc += fn(i);
+            const auto t1 = std::chrono::steady_clock::now();
+            sink = sink + acc;
+            per_root.push_back(
+                std::chrono::duration<double, std::nano>(t1 - t0).count() / n);
+        }
+        std::nth_element(per_root.begin(), per_root.begin() + reps / 2, per_root.end());
+        return per_root[reps / 2];
+    };
+
+    std::vector<std::pair<std::string, double>> out;
+    out.emplace_back("movegen", time_group([&](size_t i) {
+        chess::Movelist ml;
+        chess::movegen::legalmoves(ml, boards[i].raw_board());
+        return static_cast<float>(ml.size());
+    }));
+    out.emplace_back("board_features_own_movegen", time_group([&](size_t i) {
+        return backend::board_features(boards[i])[backend::BF_PASSED_US];
+    }));
+    out.emplace_back("context_sharp_cached", time_group([&](size_t i) {
+        roots[i]->search_context_cache.reset();
+        return roots[i]->search_context_features()[20];
+    }));
+    out.emplace_back("context_sharp_fresh", time_group([&](size_t i) {
+        roots[i]->search_context_cache.reset();
+        roots[i]->sharp_tagged = false;
+        return roots[i]->search_context_features()[20];
+    }));
+    out.emplace_back("context_cache_hit", time_group([&](size_t i) {
+        return roots[i]->search_context_features()[20];
+    }));
+    return out;
 }
