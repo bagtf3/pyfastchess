@@ -18,6 +18,7 @@
 #include <thread>
 #include <chrono>
 #include "backend.hpp"
+#include "controller.hpp"
 #include "singleton_registry.hpp"
 
 // forward decl so CollectCounts can hold a MCTSNode*
@@ -75,11 +76,36 @@ struct CollectResults {
 //   records would-stop without stopping; es_record_all records every check-in
 //   from the first.
 // spans: EMA span N gives alpha = 2 / (N + 1).
+// vscale: scales network values at PUCT selection only (stored stats stay
+//   raw; terminals keep full strength). With vscale_gate_q > 0 it applies
+//   only while the root's raw |Q| is above vscale_gate_q, else selection
+//   runs at 1; 0 applies it always.
+// ctrl: the search controller (controller.hpp), at every CTRL_CHECK_EVERY
+//   root visits; needs a two-head model and es_check_every 0. sims_max is
+//   rounded up to a check-in and held at ctrl_min_stop or more, and no search
+//   stops below ctrl_min_stop. advance_root never reuses a subtree while it
+//   is on (not even the forced matelock reuse). Rules, at each check-in:
+//   - ctrl: stability >= ctrl_s_thresh and quality >= ctrl_q_thresh on
+//     ctrl_agree_consec straight check-ins with the same leader stops.
+//   - lock: exact visit dominance (leader N - runner-up N > sims_max - root N,
+//     always true at sims_max unless the two are tied). With an extension
+//     left (ctrl_ext_max per move), a lock is rejected when D <
+//     ctrl_ext_d_max and quality < ctrl_ext_q0 - max(0, |Q| -
+//     ctrl_ext_absq0) * ctrl_ext_slope (|Q|, D: the root's unscaled search
+//     value): sims_max rises by ctrl_ext_sims (0 = never) and the ctrl
+//     streak restarts. Otherwise it stops. The leader at the first rejected
+//     lock is kept in the summary. An extension lowers pruning_factor to
+//     ctrl_ext_pruning (when pruning is on and set higher) so the extra
+//     sims reach more candidates; the next reset_early_stop puts the move's
+//     own value back.
+//   ctrl_record keeps every check-in for get_ctrl_record; checkin_break makes
+//   collect_many_leaves return at each check-in.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
     X(float, pruning_factor,           1.2f)                                \
-    X(float, vscale,                   1.0f)                                \
+    X(float, vscale,                   0.9f)                                \
+    X(float, vscale_gate_q,            0.9f)                                \
     X(float, prior_uniform_eps,        0.05f)                               \
     X(float, prior_clip_max,           0.65f)                               \
     X(int,   sims_min,                 400)                                 \
@@ -119,7 +145,21 @@ struct CollectResults {
     X(int,   rsc_top_n,                5)                                   \
     X(int,   rsc_min_visits,           60)                                  \
     X(float, rsc_visit_share_floor,    0.15f)                               \
-    X(float, rsc_margin,               0.05f)
+    X(float, rsc_margin,               0.05f)                               \
+    X(bool,  ctrl_enable,              false)                               \
+    X(int,   ctrl_min_stop,            300)                                 \
+    X(float, ctrl_s_thresh,            0.95f)                               \
+    X(float, ctrl_q_thresh,            0.98f)                               \
+    X(int,   ctrl_agree_consec,        2)                                   \
+    X(int,   ctrl_ext_max,             2)                                   \
+    X(int,   ctrl_ext_sims,            2000)                                \
+    X(float, ctrl_ext_d_max,           0.9f)                                \
+    X(float, ctrl_ext_q0,              0.7f)                                \
+    X(float, ctrl_ext_absq0,           0.6f)                                \
+    X(float, ctrl_ext_slope,           0.6666667f)                          \
+    X(float, ctrl_ext_pruning,         0.5f)                                \
+    X(bool,  ctrl_record,              false)                               \
+    X(bool,  checkin_break,            false)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -274,9 +314,23 @@ struct MCTSNode {
     float p_win  = 0.0f;      // cumulative sum of win  probs backpropped through this node
     float p_draw = 0.0f;      // cumulative sum of draw probs backpropped through this node
     float p_loss = 0.0f;      // cumulative sum of loss probs backpropped through this node
-    float W      = 0.0f;      // cumulative vscaled (win-loss); terminals at full power, NN compressed
+    // the same win/loss sums split by the evaluated leaf: network (nt) or
+    // terminal (t). Internal: only select_q reads them, to apply vscale.
+    float p_win_nt = 0.0f, p_win_t = 0.0f;
+    float p_loss_nt = 0.0f, p_loss_t = 0.0f;
+    float W      = 0.0f;      // cumulative (win-loss)
     float Q      = 0.0f;      // W / n_done, completed-backup mean; N includes pending descents
-    float Q_eff  = 0.0f;      // Q with contempt applied (white-POV); used in PUCT selection
+    float Q_eff  = 0.0f;      // Q with contempt applied (white-POV)
+
+    // PUCT's value for this node (white-POV): network results scaled by
+    // vscale, terminal results at full strength, then contempt. Computed per
+    // selection, never stored.
+    float select_q(float vscale) const noexcept {
+        if (vscale == 1.0f || n_done <= 0) return Q_eff;
+        const float v = (vscale * (p_win_nt - p_loss_nt) + (p_win_t - p_loss_t)) /
+                        static_cast<float>(n_done);
+        return v - (Q - Q_eff);
+    }
     float Qema  = 0.0f;       // EMA of Q
     float Qdelta_sign = 0.0f; // sign of last few deltas
 
@@ -384,7 +438,7 @@ struct MCTSNode {
          int visit_share_span_ = 400);
     
     // Pick best child by PUCT; lazily instantiate if missing; return child ptr.
-    MCTSNode* select_child_lazy_ptr(const SearchParams& p, CollectCounts* cc);
+    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, CollectCounts* cc);
 
     // Fill ordered_children[].sharp from the board. Runs once per node, the
     // first time it enters the sharp window.
@@ -417,6 +471,8 @@ public:
     // the EMA alphas and the early-stop collection start.
     void apply_params(const SearchParams& p);
     const SearchParams& params() const { return params_; }
+    // the vscale selection uses right now: vscale, gated on root |Q|
+    float active_vscale() const;
 
     // Walk with PUCT+virtual loss to a leaf
     // and return the leaf. Stores the chosen path internally for apply_result().
@@ -508,6 +564,40 @@ public:
     // Controller input for this check-in; advances the leader tracking and
     // the root-child visit snapshot. Needs the root expanded with priors.
     CheckInFeatures search_check_in_features();
+
+    // One search-controller check-in, kept when ctrl_record is on. rule is
+    // what the check-in did: CTRL_RULE_*.
+    struct CtrlRow {
+        CheckInFeatures features;
+        float stab = 0.0f, qual = 0.0f;
+        int root_n = 0;
+        uint16_t leader = 0;     // packed move
+        float root_q = 0.0f;     // STM-POV, from the root's unscaled WDL
+        uint8_t rule = 0;
+    };
+    static constexpr uint8_t CTRL_RULE_NONE = 0, CTRL_RULE_CTRL = 1, CTRL_RULE_LOCK = 2,
+        CTRL_RULE_EXTEND = 3;
+    const std::vector<CtrlRow>& ctrl_rows() const { return ctrl_rows_; }
+    const SearchContextFeatures& ctrl_context() const { return ctrl_context_; }
+
+    // One rejected lock: its leader, the heads and the root's unscaled STM
+    // Q and D there.
+    struct CtrlRejection {
+        uint16_t leader = 0;
+        float stab = 0.0f, qual = 0.0f, q = 0.0f, d = 0.0f;
+    };
+    // This search's controller in brief, kept with or without ctrl_record.
+    struct CtrlSummary {
+        int checkins = 0;
+        double us = 0.0;            // time inside check-ins (features + model)
+        int sims_max_start = 0;     // sims_max at the first check-in, before extensions
+        int ext = 0;                // extensions used
+        uint16_t rejected = 0;      // leader at the first rejected lock
+        float stab = 0.0f, qual = 0.0f;   // latest check-in
+        int ties = 0;               // check-ins whose top two had equal visits
+        std::vector<CtrlRejection> rejections;   // one per extension, in order
+    };
+    const CtrlSummary& ctrl_summary() const { return ctrl_sum_; }
     // Median ns of one check-in build plus snapshot, tracking left unchanged.
     double bench_search_check_in_features(int reps);
 
@@ -581,6 +671,35 @@ private:
     };
     ControllerTrack ctrl_;
     CheckInFeatures build_check_in_features(LeaderStep& step) const;
+    // advances ctrl_ past one check-in; caller holds tree_mutex_ or is the
+    // (lock-free) collect loop
+    void commit_check_in_nolock(const LeaderStep& step);
+
+    // Search-controller state for this search, reset by reset_early_stop.
+    ControllerState ctrl_state_;
+    int ctrl_next_boundary_ = CTRL_CHECK_EVERY;
+    int ctrl_streak_ = 0;              // straight agreeing check-ins on one leader
+    uint16_t ctrl_streak_leader_ = 0;
+    int ctrl_ext_ = 0;                 // extensions used this move
+    uint16_t ctrl_rejected_ = 0;       // leader at the first rejected lock
+    float ctrl_pruning_restore_ = -1.0f;  // pruning_factor before an extension; -1 = untouched
+    std::vector<CtrlRow> ctrl_rows_;
+    CtrlSummary ctrl_sum_;
+    SearchContextFeatures ctrl_context_{};
+    void ctrl_check_in_nolock(int root_n);
+    // a lock (or sims_max): accept, extend once, or take the emergency extension
+    void ctrl_lock_nolock(uint16_t leader, float qual, float q, float d);
+    void ctrl_raise_sims_max(int extra);
+    // STM-POV root value from the raw WDL sums, so vscale never enters it
+    void root_value_unscaled(float& q, float& d) const;
+    void ctrl_trip(const char* reason, uint8_t rule);
+
+    // Children ranked for play: most visits, then (ties) STM Q as W / n_done, decayed
+    // visit share, prior, then ordered_children order, so there is always one
+    // leader. best(), root_child_details, the principal variation, the check-in
+    // top-4 slots and the controller's lock all use this order. Returns up
+    // to k indices into node's ordered_children.
+    std::vector<int> ranked_children(const MCTSNode* node, int k) const;
     void snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const;
     uint64_t tot_new_ = 0, tot_cached_ = 0, tot_terminal_ = 0, tot_blocked_ = 0;
     std::chrono::steady_clock::time_point move_start_ = std::chrono::steady_clock::now();

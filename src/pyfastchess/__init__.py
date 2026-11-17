@@ -1,5 +1,13 @@
+import os as _os
 from importlib import import_module
+from importlib.util import find_spec as _find_spec
 import numpy as _np
+
+# _core links onnxruntime.dll, installed next to it (which, in an editable
+# install, is site-packages rather than this source dir); load that copy
+# rather than any other onnxruntime.dll on the search path
+if hasattr(_os, "add_dll_directory"):
+    _os.add_dll_directory(_os.path.dirname(_find_spec("pyfastchess._core").origin))
 
 _core = import_module("pyfastchess._core")
 
@@ -31,6 +39,37 @@ NN_FEATURE_NAMES = _core.NN_FEATURE_NAMES
 CHECK_IN_FEATURE_NAMES = _core.CHECK_IN_FEATURE_NAMES
 search_context_features_for = _core.search_context_features_for
 bench_search_context_features = _core.bench_search_context_features
+
+
+# search controller
+CTRL_FEATURE_VERSION = _core.CTRL_FEATURE_VERSION
+CTRL_CHECK_EVERY = _core.CTRL_CHECK_EVERY
+CTRL_RULES = _core.CTRL_RULES
+search_controller_loaded = _core.search_controller_loaded
+controller_run = _core.controller_run
+
+
+def load_search_controller(ctrl_dir):
+    """Load an exported controller (<checkpoint>.ctrl/ from chessbot's
+    export_controller) for every tree in this process. Its meta.json must
+    match the compiled feature layout exactly; any mismatch raises."""
+    import json
+    with open(_os.path.join(ctrl_dir, "meta.json")) as f:
+        meta = json.load(f)
+    want = {"feature_version": CTRL_FEATURE_VERSION, "check_every": CTRL_CHECK_EVERY,
+            "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES),
+            "checkin_names": list(CHECK_IN_FEATURE_NAMES)}
+    for key, value in want.items():
+        if meta.get(key) != value:
+            raise ValueError(f"search controller {ctrl_dir}: {key} does not match this "
+                             f"build ({meta.get(key)!r} vs {value!r})")
+    if meta.get("heads") not in ("two_head", "quality_only"):
+        raise ValueError(f"search controller {ctrl_dir}: unknown heads {meta.get('heads')!r}")
+    _core._load_search_controller(_os.path.join(ctrl_dir, "init.onnx"),
+                                  _os.path.join(ctrl_dir, "step.onnx"),
+                                  [int(r) for r in meta["cache_rows"]],
+                                  meta["heads"] == "two_head")
+    return meta
 
 
 def lc0_features_float(board):

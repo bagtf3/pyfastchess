@@ -777,6 +777,79 @@ PYBIND11_MODULE(_core, m) {
                "search has moved past the last check-in.")
           .def("latest_checkin", &MCTSTree::latest_checkin,
                "Newest es_record_all snapshot this move, or None.")
+          .def("active_vscale", &MCTSTree::active_vscale,
+               "The vscale selection uses now: vscale, or 1 while vscale_gate_q is "
+               "set and the root's raw |Q| is not above it.")
+          .def("select_values", [](const MCTSTree& t) {
+               const MCTSNode* r = t.root();
+               py::dict d;
+               if (!r) return d;
+               const float vs = t.active_vscale();
+               d["root"] = r->select_q(vs);
+               for (const auto& ce : r->ordered_children)
+                    if (ce.child && ce.child->n_done > 0)
+                         d[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
+                              ce.child->select_q(vs);
+               return d;
+          }, "PUCT's value term (white-POV, vscale and contempt applied) for the root "
+             "and each root child with a completed backup. Read-only; for checks.")
+          .def("get_ctrl_summary", [](const MCTSTree& t) {
+               const auto& c = t.ctrl_summary();
+               py::dict d;
+               d["checkins"] = c.checkins;
+               d["ms"] = c.us / 1000.0;
+               d["sims_max_start"] = c.sims_max_start;
+               d["ext"] = c.ext;
+               d["rejected"] = c.rejected ? backend::Board::uci_from_packed(c.rejected) : "";
+               d["stab"] = c.stab;
+               d["qual"] = c.qual;
+               d["ties"] = c.ties;
+               py::list rej;
+               for (const auto& r : c.rejections)
+                    rej.append(py::make_tuple(backend::Board::uci_from_packed(r.leader),
+                                              r.stab, r.qual, r.q, r.d));
+               d["rejections"] = rej;
+               return d;
+          }, "This search's controller in brief: check-ins, ms inside check-ins, "
+             "sims_max before extensions, ext (extensions used), the first "
+             "rejected leader's uci, latest stability and quality, check-ins with "
+             "the top two tied on visits, and per rejected lock (leader uci, "
+             "stab, qual, root STM Q, D).")
+          .def("get_ctrl_record", [](const MCTSTree& t) {
+               const auto& rows = t.ctrl_rows();
+               const py::ssize_t n = static_cast<py::ssize_t>(rows.size());
+               py::array_t<float> feats({n, static_cast<py::ssize_t>(NUM_CHECK_IN_FEATURES)});
+               py::array_t<float> probs({n, py::ssize_t{2}});
+               py::array_t<int32_t> root_n(n);
+               py::array_t<float> root_q(n);
+               py::array_t<uint8_t> rule(n);
+               py::list leader;
+               auto f = feats.mutable_unchecked<2>();
+               auto p = probs.mutable_unchecked<2>();
+               for (py::ssize_t i = 0; i < n; ++i) {
+                    const auto& r = rows[i];
+                    for (int j = 0; j < NUM_CHECK_IN_FEATURES; ++j)
+                         f(i, j) = r.features[j];
+                    p(i, 0) = r.stab;
+                    p(i, 1) = r.qual;
+                    root_n.mutable_at(i) = r.root_n;
+                    root_q.mutable_at(i) = r.root_q;
+                    rule.mutable_at(i) = r.rule;
+                    leader.append(r.leader ? backend::Board::uci_from_packed(r.leader) : "");
+               }
+               py::dict d;
+               d["context"] = float_array(t.ctrl_context());
+               d["features"] = feats.attr("astype")("float16");
+               d["probs"] = probs;
+               d["root_n"] = root_n;
+               d["root_q"] = root_q;
+               d["rule"] = rule;
+               d["leader"] = leader;
+               d["stop_reason"] = t.es_stop_reason();
+               return d;
+          }, "This search's controller check-ins (ctrl_record): context float32[48], "
+             "features float16[T,64], probs float32[T,2] (stability, quality), root_n, "
+             "root_q (STM, unscaled), rule (codes in CTRL_RULES), leader uci, stop_reason.")
 
           .def_property_readonly("epoch", &MCTSTree::epoch);
 
@@ -962,6 +1035,39 @@ PYBIND11_MODULE(_core, m) {
                return float_array(make_expanded_node(b, wdl, priors)->search_context_features());
           }, py::arg("board"), py::arg("wdl_white_pov"), py::arg("raw_priors"),
              "search_context_features of a root expanded with these {uci: raw prior}.");
+
+          m.attr("CTRL_FEATURE_VERSION") = std::string(CTRL_FEATURE_VERSION);
+          m.attr("CTRL_CHECK_EVERY") = CTRL_CHECK_EVERY;
+          m.attr("CTRL_RULES") = std::map<int, std::string>{
+               {MCTSTree::CTRL_RULE_NONE, "none"}, {MCTSTree::CTRL_RULE_CTRL, "ctrl"},
+               {MCTSTree::CTRL_RULE_LOCK, "lock"}, {MCTSTree::CTRL_RULE_EXTEND, "extend"}};
+          m.def("_load_search_controller", &load_controller,
+               py::arg("init_path"), py::arg("step_path"), py::arg("cache_rows"),
+               py::arg("two_head"),
+               "Load the exported init / step graphs; use "
+               "pyfastchess.load_search_controller, which checks meta.json first.");
+          m.def("search_controller_loaded", []() { return controller_model() != nullptr; });
+          m.def("controller_run", [](py::array_t<float, py::array::c_style | py::array::forcecast> context,
+                                     py::array_t<float, py::array::c_style | py::array::forcecast> checkins) {
+               const ControllerModel* model = controller_model();
+               if (!model) throw std::runtime_error("no search controller loaded");
+               if (context.size() != NUM_SEARCH_CONTEXT_FEATURES || checkins.ndim() != 2 ||
+                   checkins.shape(1) != NUM_CHECK_IN_FEATURES)
+                    throw std::invalid_argument("expected context (48,) and checkins (T, 64)");
+               ControllerState state;
+               state.init(*model, context.data());
+               const py::ssize_t t = checkins.shape(0);
+               py::array_t<float> out({t, py::ssize_t{2}});
+               auto o = out.mutable_unchecked<2>();
+               for (py::ssize_t i = 0; i < t; ++i) {
+                    const auto pr = state.step(*model, checkins.data(i, 0));
+                    o(i, 0) = pr[0];
+                    o(i, 1) = pr[1];
+               }
+               return out;
+          }, py::arg("context"), py::arg("checkins"),
+             "Head probabilities (T, 2) for one search's check-ins, stepped through the "
+             "cached graphs exactly as a tree does; for parity tests.");
 
           m.def("bench_search_context_features", &bench_search_context_features,
                py::arg("boards"), py::arg("reps") = 200,

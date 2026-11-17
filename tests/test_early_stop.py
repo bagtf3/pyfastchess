@@ -192,8 +192,10 @@ def test_tier2_fires_on_a_two_horse_race():
         START_FEN, make_stub_infer(values), es, sim_budget=4000)
 
     assert tree.es_tripped
-    assert tree.es_stop_reason in ("tier2", "full")
-    if tree.es_stop_reason == "tier2":
+    # exact visit ties go to the better STM Q (ranked_children), so the
+    # leader no longer flip-flops on ties and tier1 can fire here too
+    assert tree.es_stop_reason in ("tier1", "tier2", "full")
+    if tree.es_stop_reason in ("tier1", "tier2"):
         top_uci, _ = tree.best()
         assert top_uci in (a, b)
 

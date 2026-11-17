@@ -26,6 +26,18 @@ cd pyfastchess
 pip install -e .
 ```
 
+The search controller runs on ONNX Runtime's C++ API. The build expects the
+official CPU release unpacked at `third_party/onnxruntime` (git-ignored):
+
+```bash
+mkdir -p third_party && cd third_party
+curl -L -o ort.zip https://github.com/microsoft/onnxruntime/releases/download/v1.18.0/onnxruntime-win-x64-1.18.0.zip
+unzip ort.zip && mv onnxruntime-win-x64-1.18.0 onnxruntime && rm ort.zip
+```
+
+`onnxruntime.dll` is installed next to `_core`, and `pyfastchess/__init__.py`
+adds that directory to the DLL search path before importing `_core`.
+
 ---
 
 ## 🧑‍💻 Usage
