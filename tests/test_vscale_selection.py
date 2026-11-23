@@ -27,7 +27,7 @@ STALE = "8/8/8/8/8/8/2Q5/k2K4 w - - 0 1"
 MATED_NEXT = "k7/3Q4/1K5p/8/8/8/8/8 b - - 0 1"
 
 PARAMS = dict(c_puct=2.0, sims_max=600, sims_min=300, dirichlet_eps=0.0, fpu_reduction=0.2,
-              es_check_every=0, contempt_fight_c=0.0, tree_reuse=True, vscale_gate_q=0.0)
+              contempt_fight_c=0.0, tree_reuse=True, vscale_gate_q=0.0)
 TOL = 1e-5
 
 

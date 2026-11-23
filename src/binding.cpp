@@ -443,58 +443,12 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("n_done",         &ChildDetail::n_done)
           .def_readonly("Q_eff",          &ChildDetail::Q_eff);
 
-     py::class_<GapBlock>(m, "GapBlock")
-          .def_readonly("sims",   &GapBlock::sims)
-          .def_readonly("leader", &GapBlock::leader);
-     
      py::class_<PVItem>(m, "PVItem")
           .def_readonly("uci", &PVItem::uci)
           .def_readonly("visits", &PVItem::visits)
           .def_readonly("P", &PVItem::P)
           .def_readonly("Q", &PVItem::Q)
           .def_readonly("Qmm", &PVItem::Qmm);
-
-     py::class_<CheckinSnapshot>(m, "CheckinSnapshot")
-          .def_readonly("sims",         &CheckinSnapshot::sims)
-          .def_readonly("n_done",       &CheckinSnapshot::n_done)
-          .def_readonly("ns",           &CheckinSnapshot::ns)
-          .def_readonly("tot_new",      &CheckinSnapshot::tot_new)
-          .def_readonly("tot_cached",   &CheckinSnapshot::tot_cached)
-          .def_readonly("tot_terminal", &CheckinSnapshot::tot_terminal)
-          .def_readonly("tot_blocked",  &CheckinSnapshot::tot_blocked)
-          .def_readonly("inflight",     &CheckinSnapshot::inflight)
-          .def_readonly("jsd",          &CheckinSnapshot::jsd)
-          .def_readonly("delta_12",     &CheckinSnapshot::delta_12)
-          .def_readonly("dQ12",         &CheckinSnapshot::dQ12)
-          .def_readonly("tier1_fail",   &CheckinSnapshot::tier1_fail)
-          .def_readonly("tier2_fail",   &CheckinSnapshot::tier2_fail)
-          .def_readonly("would_stop",   &CheckinSnapshot::would_stop)
-          .def_readonly("reason",       &CheckinSnapshot::reason)
-          .def_readonly("pick",         &CheckinSnapshot::pick)
-          .def_readonly("gap_veto",     &CheckinSnapshot::gap_veto)
-          .def_readonly("rsc_argmax",   &CheckinSnapshot::rsc_argmax)
-          .def_readonly("root_Q",       &CheckinSnapshot::root_Q)
-          .def_readonly("root_Qmm",     &CheckinSnapshot::root_Qmm)
-          .def_readonly("root_win",     &CheckinSnapshot::root_win)
-          .def_readonly("root_draw",    &CheckinSnapshot::root_draw)
-          .def_readonly("root_loss",    &CheckinSnapshot::root_loss)
-          .def_readonly("avg_depth",    &CheckinSnapshot::avg_depth)
-          .def_readonly("max_depth",    &CheckinSnapshot::max_depth)
-          .def_readonly("children",     &CheckinSnapshot::children)
-          .def_readonly("rcs",          &CheckinSnapshot::rcs)
-          .def_readonly("pv1_len",      &CheckinSnapshot::pv1_len)
-          .def_readonly("pv2_len",      &CheckinSnapshot::pv2_len);
-
-     py::class_<EsCheckinRow>(m, "EsCheckinRow")
-          .def_readonly("sims",      &EsCheckinRow::sims)
-          .def_readonly("jsd",       &EsCheckinRow::jsd)
-          .def_readonly("delta_12",  &EsCheckinRow::delta_12)
-          .def_readonly("dQ12",      &EsCheckinRow::dQ12)
-          .def_readonly("Q1",        &EsCheckinRow::Q1)
-          .def_readonly("Qema1",     &EsCheckinRow::Qema1)
-          .def_property_readonly("top_uci",    [](const EsCheckinRow& r){ return r.top_uci(); })
-          .def_property_readonly("second_uci", [](const EsCheckinRow& r){ return r.second_uci(); })
-          .def_property_readonly("third_uci",  [](const EsCheckinRow& r){ return r.third_uci(); });
 
      
      py::class_<MCTSNode>(m, "MCTSNode")
@@ -631,7 +585,6 @@ PYBIND11_MODULE(_core, m) {
           .def("effective_mbs", &MCTSTree::effective_mbs, py::arg("base"),
                py::arg("start_cap") = 0)
           .def("sharp_by_depth", &MCTSTree::sharp_by_depth)
-          .def("gap_block", &MCTSTree::gap_block)
           .def("collect_one_leaf", &MCTSTree::collect_one_leaf,
                py::return_value_policy::reference_internal)  // <- ties node lifetime to 'self'
           
@@ -760,23 +713,12 @@ PYBIND11_MODULE(_core, m) {
           .def("depth_stats",        &MCTSTree::depth_stats)
           .def("principal_variation", &MCTSTree::principal_variation,
                py::arg("max_len") = 24, py::arg("start_move") = "")
-          .def("robust_selection_criteria",
-               &MCTSTree::robust_selection_criteria,
-               py::arg("top_n") = -1,
-               py::arg("min_visits") = -1,
-               "top_n / min_visits < 0 take rsc_top_n / rsc_min_visits from params.")
           .def("advance_root", &MCTSTree::advance_root, py::arg("move_uci"),
                py::call_guard<py::gil_scoped_acquire>())
 
           .def("reset_early_stop", &MCTSTree::reset_early_stop)
           .def_property_readonly("es_tripped", &MCTSTree::es_tripped)
           .def_property_readonly("es_stop_reason", &MCTSTree::es_stop_reason)
-          .def("es_debug_rows", &MCTSTree::es_debug_rows)
-          .def("gather_stop_stats", &MCTSTree::gather_stop_stats,
-               "es_record_all snapshots this move, plus a final one when the "
-               "search has moved past the last check-in.")
-          .def("latest_checkin", &MCTSTree::latest_checkin,
-               "Newest es_record_all snapshot this move, or None.")
           .def("active_vscale", &MCTSTree::active_vscale,
                "The vscale selection uses now: vscale, or 1 while vscale_gate_q is "
                "set and the root's raw |Q| is not above it.")

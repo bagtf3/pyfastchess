@@ -326,15 +326,10 @@ void MCTSTree::apply_params(const SearchParams& p) {
         throw std::invalid_argument("search params: sharp_M must be > 0");
     if (p.qmm_gate < 0)
         throw std::invalid_argument("search params: qmm_gate must be >= 0");
-    if (!(p.qmm_gap_block >= 0.0f))
-        throw std::invalid_argument("search params: qmm_gap_block must be >= 0");
     if (p.ctrl_enable) {
         if (!controller_model())
             throw std::invalid_argument(
                 "search params: ctrl_enable needs a model; call load_search_controller first");
-        if (p.es_check_every > 0)
-            throw std::invalid_argument(
-                "search params: ctrl_enable needs es_check_every 0 (one stop rule at a time)");
         if (!controller_two_head())
             throw std::invalid_argument(
                 "search params: the controller rules need a two-head model (stability)");
@@ -361,10 +356,8 @@ void MCTSTree::apply_params(const SearchParams& p) {
         q.sims_max = std::max(q.ctrl_min_stop, (q.sims_max + step - 1) / step * step);
     }
     q.noise_on_ = q.dirichlet_eps > 0.0f && q.dirichlet_alpha > 0.0f;
-    q.es_on_ = q.es_check_every > 0;
     q.sharp_on_ = q.sharp_boost > 0.0f;
     q.contempt_on_ = q.contempt_fight_c > 0.0f;
-    q.qmm_gap_block_on_ = q.qmm_gap_block > 0.0f;
     q.pruning_on_ = q.pruning_factor > 0.0f;
     q.descent_cap_on_ = q.tree_descent_cap > 0;
 
@@ -373,27 +366,16 @@ void MCTSTree::apply_params(const SearchParams& p) {
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
     qdelta_d_ = 1.0f - qdelta_a_;
 
-    const int span = std::max(q.es_tier1_consec, q.es_tier2_consec) * q.es_check_every;
-    es_collect_start_ = q.es_record_all ? 0 : std::max(0, q.sims_min - span);
-
     if (contempt_changed && root_) {
         latch_contempt_nolock();
         refresh_contempt_nolock();
     }
 
-    // A raised sims_max resumes a search that stopped "full": the budget
-    // stop clears and check-ins carry on from the last whole interval. The
-    // full stop fires before that sim's check-in, so record_all takes it here.
+    // A raised sims_max resumes a search that stopped "full"
     const int root_n = root_ ? root_->visit_count() : 0;
     if (es_tripped_ && es_stop_reason_ == "full" && root_n < q.sims_max) {
         es_tripped_ = false;
         es_stop_reason_.clear();
-        if (q.es_check_every > 0)
-            es_last_check_sims_ = root_n - root_n % q.es_check_every;
-        if (q.es_record_all) {
-            auto [rsc, details] = robust_selection_criteria();
-            es_snapshots_.push_back(take_snapshot(root_n, rsc, details));
-        }
     }
 }
 
@@ -622,12 +604,6 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
 
         if (!node) break;
 
-        // move totals for the es_record_all snapshots
-        if (tag == CollectTag::NEW_LEAF) ++tot_new_;
-        else if (tag == CollectTag::CACHED) ++tot_cached_;
-        else if (tag == CollectTag::TERMINAL) ++tot_terminal_;
-        else ++tot_blocked_;
-
         // checked every descent (not once per Python tick), so this lands
         // on exact sim counts even through a mate-lock TERMINAL run
         bool at_check_in = false;
@@ -646,14 +622,9 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
                 es_stop_reason_ = "full";
             }
         } else if (tag != CollectTag::BLOCKED) {
-            const int root_n = root_->visit_count();
-            if (root_n >= params_.sims_max) {
+            if (root_->visit_count() >= params_.sims_max) {
                 es_tripped_ = true;
                 es_stop_reason_ = "full";
-            } else if (params_.es_on_ && root_n >= es_collect_start_ &&
-                       root_n - es_last_check_sims_ >= params_.es_check_every) {
-                es_last_check_sims_ = root_n;
-                evaluate_early_stop(root_n);
             }
         }
 
@@ -1464,7 +1435,6 @@ bool MCTSTree::advance_root(const std::string& mv) {
     release_blocked_queue();   // raw node pointers do not survive the promotion
     noise_added_ = false;
     sharp_by_depth_.fill(0);
-    gap_block_ = GapBlock{};
 
     auto old_root = std::move(root_);
     if (!old_root) return false;
@@ -1699,142 +1669,9 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
     return pv;
 }
 
-std::pair<
-    std::optional<std::unordered_map<std::string, float>>,
-    std::vector<ChildDetail>
-> MCTSTree::robust_selection_criteria(int top_n, int min_visits) {
-    if (top_n < 0) top_n = params_.rsc_top_n;
-    if (min_visits < 0) min_visits = params_.rsc_min_visits;
-    std::vector<ChildDetail> details = root_child_details();
-
-    if (details.size() <= 1) {
-        return {std::nullopt, std::move(details)};
-    }
-
-    if (top_n <= 0) {
-        return {std::nullopt, std::move(details)};
-    }
-
-    if (min_visits < 0) {
-        min_visits = 0;
-    }
-
-    const int k = std::min<int>(top_n, static_cast<int>(details.size()));
-
-    std::vector<const ChildDetail*> top;
-    top.reserve(k);
-    for (int i = 0; i < k; ++i) {
-        if (details[i].N >= min_visits) {
-            top.push_back(&details[i]);
-        }
-    }
-
-    if (top.empty()) {
-        return {std::nullopt, std::move(details)};
-    }
-
-    const MCTSNode* r = root_.get();
-    const float flip = (r && r->board.white_to_move()) ? 1.0f : -1.0f;
-
-    auto minmax01 = [](const std::vector<float>& v) {
-        std::vector<float> out;
-        out.resize(v.size(), 0.5f);
-
-        if (v.empty()) return out;
-
-        float lo = v[0];
-        float hi = v[0];
-        for (float x : v) {
-            if (x < lo) lo = x;
-            if (x > hi) hi = x;
-        }
-
-        if (hi <= lo) {
-            return out;
-        }
-
-        const float inv = 1.0f / (hi - lo);
-        for (size_t i = 0; i < v.size(); ++i) {
-            out[i] = (v[i] - lo) * inv;
-        }
-
-        return out;
-    };
-
-    auto to_prob = [](const std::vector<float>& v01) {
-        std::vector<float> out;
-        out.resize(v01.size(), 0.0f);
-
-        float s = 0.0f;
-        for (float x : v01) s += x;
-
-        if (s <= 0.0f) {
-            const float invk = 1.0f / static_cast<float>(v01.size());
-            for (size_t i = 0; i < v01.size(); ++i) out[i] = invk;
-            return out;
-        }
-
-        const float inv = 1.0f / s;
-        for (size_t i = 0; i < v01.size(); ++i) out[i] = v01[i] * inv;
-        return out;
-    };
-
-    std::vector<float> v_vis;
-    std::vector<float> v_q;
-    std::vector<float> v_qe;
-    std::vector<float> v_vs;
-    std::vector<float> v_ds;
-
-    v_vis.reserve(top.size());
-    v_q.reserve(top.size());
-    v_qe.reserve(top.size());
-    v_vs.reserve(top.size());
-    v_ds.reserve(top.size());
-
-    for (const ChildDetail* d : top) {
-        v_vis.push_back(static_cast<float>(d->N));
-        v_q.push_back(flip * d->Q);
-        v_qe.push_back(flip * d->Qema);
-        v_vs.push_back(d->visit_share);
-        v_ds.push_back(d->Qdelta_sign);
-    }
-
-    const std::vector<float> p_vis = to_prob(minmax01(v_vis));
-    const std::vector<float> p_q = to_prob(minmax01(v_q));
-    const std::vector<float> p_qe = to_prob(minmax01(v_qe));
-    const std::vector<float> p_vs = to_prob(minmax01(v_vs));
-    const std::vector<float> p_ds = to_prob(minmax01(v_ds));
-
-    const float w = 0.2f;
-
-    std::unordered_map<std::string, float> rsc;
-    rsc.reserve(top.size());
-
-    for (size_t i = 0; i < top.size(); ++i) {
-        const float score =
-            w * p_vis[i] +
-            w * p_q[i] +
-            w * p_qe[i] +
-            w * p_vs[i] +
-            w * p_ds[i];
-
-        rsc[top[i]->uci] = score;
-    }
-
-    return {std::move(rsc), std::move(details)};
-}
-
-// --- tiered early-stop ---
-
 void MCTSTree::reset_early_stop() {
     es_tripped_ = false;
     es_stop_reason_.clear();
-    es_last_check_sims_ = 0;
-    es_window_.clear();
-    es_debug_rows_.clear();
-    es_snapshots_.clear();
-    tot_new_ = tot_cached_ = tot_terminal_ = tot_blocked_ = 0;
-    move_start_ = std::chrono::steady_clock::now();
     ctrl_ = ControllerTrack{};
     ctrl_.last_root_n = root_ ? root_->visit_count() : 0;
     snapshot_root_visits(ctrl_.last_visits);
@@ -2203,328 +2040,6 @@ double MCTSTree::bench_search_check_in_features(int reps) {
     }
     std::nth_element(ns.begin(), ns.begin() + reps / 2, ns.end());
     return ns[reps / 2];
-}
-
-namespace {
-float find_top5_share(const EsCheckinRow& row, const std::string& uci) {
-    for (int i = 0; i < row.top5_n; ++i) {
-        if (row.top5_uci[i] == uci) return row.top5_share[i];
-    }
-    return 0.0f;
-}
-}  // namespace
-
-void MCTSTree::evaluate_early_stop(int sims_done) {
-    auto [rsc, details] = robust_selection_criteria();
-    if (details.size() < 2) {
-        if (params_.es_record_all)
-            es_snapshots_.push_back(take_snapshot(sims_done, rsc, details));
-        return;
-    }
-
-    // details is already sorted by N descending (root_child_details).
-    const int top5_n = std::min<int>(5, static_cast<int>(details.size()));
-    long total_n = 0;
-    for (int i = 0; i < top5_n; ++i) total_n += details[i].N;
-
-    EsCheckinRow row;
-    row.sims = sims_done;
-    row.top5_n = top5_n;
-    for (int i = 0; i < top5_n; ++i) {
-        row.top5_uci[i] = details[i].uci;
-        row.top5_share[i] = (total_n > 0)
-            ? static_cast<float>(details[i].N) / static_cast<float>(total_n)
-            : 1.0f / static_cast<float>(top5_n);
-    }
-    row.delta_12 = details[0].N - details[1].N;
-
-    const MCTSNode* r = root_.get();
-    const float flip = (r && r->board.white_to_move()) ? 1.0f : -1.0f;
-    row.Q1 = details[0].Q;
-    row.Qema1 = details[0].Qema;
-    row.dQ12 = flip * (details[0].Q - details[1].Q);
-
-    // JSD reference: previous checkin's top5 (filtered to this checkin's
-    // top5 keys, renormalized), or normalized priors over ALL children on
-    // the first checkin of this move -- same fallback shape as the deleted
-    // Python record_es_check.
-    float ref_vals[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float ref_total = 0.0f;
-
-    if (es_window_.empty()) {
-        float prior_total = 0.0f;
-        for (const auto& d : details) prior_total += d.prior;
-        for (int i = 0; i < top5_n; ++i) {
-            float p = 0.0f;
-            for (const auto& d : details) {
-                if (d.uci == row.top5_uci[i]) { p = d.prior; break; }
-            }
-            ref_vals[i] = (prior_total > 0.0f) ? p / prior_total : 0.0f;
-            ref_total += ref_vals[i];
-        }
-    } else {
-        const EsCheckinRow& prev = es_window_.back();
-        for (int i = 0; i < top5_n; ++i) {
-            ref_vals[i] = find_top5_share(prev, row.top5_uci[i]);
-            ref_total += ref_vals[i];
-        }
-    }
-
-    if (ref_total > 0.0f) {
-        for (int i = 0; i < top5_n; ++i) ref_vals[i] /= ref_total;
-    } else {
-        for (int i = 0; i < top5_n; ++i) ref_vals[i] = 1.0f / static_cast<float>(top5_n);
-    }
-
-    double jsd = 0.0;
-    for (int i = 0; i < top5_n; ++i) {
-        const double pi = ref_vals[i];
-        const double qi = row.top5_share[i];
-        const double mi = 0.5 * (pi + qi);
-        if (pi > 0.0) jsd += 0.5 * pi * std::log(pi / mi);
-        if (qi > 0.0) jsd += 0.5 * qi * std::log(qi / mi);
-    }
-    row.jsd = jsd;
-
-    es_window_.push_back(row);
-    const size_t cap = static_cast<size_t>(
-        std::max(params_.es_tier1_consec, params_.es_tier2_consec));
-    if (es_window_.size() > cap) es_window_.erase(es_window_.begin());
-    es_debug_rows_.push_back(row);
-
-    // below sims_min the check-in is recorded but not eligible to stop.
-    // Selfplay skips tier2 once tier1 passes; snapshots record both.
-    int t1 = -1, t2 = -1;
-    if (sims_done >= params_.sims_min) {
-        t1 = tier1_check(rsc, details);
-        if (t1 != 0 || params_.es_record_all) t2 = tier2_check(rsc, details);
-    }
-    const bool rules_pass = (t1 == 0 || t2 == 0);
-    const std::string reason = !rules_pass ? "" : (t1 == 0 ? "tier1" : "tier2");
-
-    // a stop here plays the leader; qmm_gap_block checks it
-    std::string pick;
-    bool gap_veto = false;
-    if (rules_pass) {
-        const ChildDetail& pd = details[0];
-        pick = pd.uci;
-        const float qmm_gap = flip * (pd.Qmm - pd.Q);
-        gap_veto = params_.qmm_gap_block_on_ && qmm_gap < -params_.qmm_gap_block;
-    }
-
-    if (params_.es_record_all) {
-        CheckinSnapshot s = take_snapshot(sims_done, rsc, details);
-        s.jsd = row.jsd;
-        s.delta_12 = row.delta_12;
-        s.dQ12 = row.dQ12;
-        s.tier1_fail = t1;
-        s.tier2_fail = t2;
-        s.would_stop = rules_pass && !gap_veto;
-        s.reason = reason;
-        s.pick = pick;
-        s.gap_veto = gap_veto;
-        es_snapshots_.push_back(std::move(s));
-    }
-
-    if (!rules_pass) return;
-    if (gap_veto) {
-        if (!gap_block_.sims) {
-            gap_block_.sims = sims_done;
-            gap_block_.leader = pick;
-        }
-        return;
-    }
-    if (params_.es_observe_only) return;
-    es_tripped_ = true;
-    es_stop_reason_ = reason;
-}
-
-CheckinSnapshot MCTSTree::take_snapshot(
-        int sims,
-        const std::optional<std::unordered_map<std::string, float>>& rsc,
-        const std::vector<ChildDetail>& details) {
-    CheckinSnapshot s;
-    s.sims = sims;
-    s.ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - move_start_).count();
-    s.tot_new = tot_new_;
-    s.tot_cached = tot_cached_;
-    s.tot_terminal = tot_terminal_;
-    s.tot_blocked = tot_blocked_;
-    s.inflight = static_cast<int>(pending_nodes_.size() + inflight_nodes_.size());
-
-    const MCTSNode* r = root_.get();
-    if (r) {
-        s.n_done = r->n_done;
-        s.root_Q = r->Q;
-        s.root_Qmm = r->Qmm_is_set ? r->Qmm : r->Q;
-        const int nv = r->visit_count();
-        const float inv = (nv > 0) ? 1.0f / static_cast<float>(nv) : 0.0f;
-        s.root_win = r->p_win * inv;
-        s.root_draw = r->p_draw * inv;
-        s.root_loss = r->p_loss * inv;
-    }
-    auto [avg_depth, max_depth] = depth_stats();
-    s.avg_depth = avg_depth;
-    s.max_depth = max_depth;
-
-    float rsc_max = -std::numeric_limits<float>::infinity();
-    for (const auto& d : details) {
-        if (d.N <= 0) continue;
-        s.children.push_back(d);
-        float v = std::numeric_limits<float>::quiet_NaN();
-        if (rsc) {
-            auto it = rsc->find(d.uci);
-            if (it != rsc->end()) {
-                v = it->second;
-                if (v > rsc_max) { rsc_max = v; s.rsc_argmax = d.uci; }
-            }
-        }
-        s.rcs.push_back(v);
-    }
-
-    if (!s.children.empty())
-        s.pv1_len = static_cast<int>(
-            principal_variation(kSnapshotPvMax, s.children[0].uci).size());
-    if (s.children.size() > 1)
-        s.pv2_len = static_cast<int>(
-            principal_variation(kSnapshotPvMax, s.children[1].uci).size());
-    return s;
-}
-
-const std::vector<CheckinSnapshot>& MCTSTree::gather_stop_stats() {
-    const MCTSNode* r = root_.get();
-    if (params_.es_record_all && r) {
-        const int sims = r->visit_count();
-        if (es_snapshots_.empty() || es_snapshots_.back().sims != sims) {
-            auto [rsc, details] = robust_selection_criteria();
-            es_snapshots_.push_back(take_snapshot(sims, rsc, details));
-        }
-    }
-    return es_snapshots_;
-}
-
-std::optional<CheckinSnapshot> MCTSTree::latest_checkin() const {
-    if (es_snapshots_.empty()) return std::nullopt;
-    return es_snapshots_.back();
-}
-
-// Returns the first failing condition, 0 when every condition passes.
-// 8 = not enough check-ins in the window yet.
-int MCTSTree::tier1_check(const std::optional<std::unordered_map<std::string, float>>& rsc,
-                          const std::vector<ChildDetail>& details) {
-    const int n = params_.es_tier1_consec;
-    if (static_cast<int>(es_window_.size()) < n) return 8;
-
-    const size_t start = es_window_.size() - static_cast<size_t>(n);
-    const std::string top = es_window_.back().top_uci();
-
-    for (size_t i = start; i < es_window_.size(); ++i) {
-        const EsCheckinRow& c = es_window_[i];
-        if (c.top_uci() != top) return 1;                                   // cond 1
-        if (c.jsd > params_.es_tier1_jsd_thresh) return 2;                  // cond 2
-        if (i > start && c.jsd > es_window_[i - 1].jsd + 0.0005) return 3;  // cond 3, epsilon tolerance
-        if (i > start && c.delta_12 < es_window_[i - 1].delta_12) return 4; // cond 4
-    }
-
-    // cond 5, stop-time only: top-visited move is also the RSC argmax,
-    // clears the visit-share floor, and beats the runner-up by the margin.
-    if (!rsc || details.empty() || details[0].uci != top) return 5;
-
-    const MCTSNode* r5 = root_.get();
-    const float flip5 = (r5 && r5->board.white_to_move()) ? 1.0f : -1.0f;
-
-    if (rsc->size() < 2) {
-        // A mega-runaway: everything but the leader stayed under
-        // rsc_min_visits, so there's nothing to margin-compare against.
-        // That's maximum confidence, not missing evidence -- fall back to
-        // "has d0's own Q converged with its recent-form Qema" instead.
-        if (flip5 * (details[0].Q - details[0].Qema) >= 0.15f) return 5;
-    } else {
-        std::string rsc_argmax;
-        float rsc_max = -std::numeric_limits<float>::infinity();
-        for (const auto& kv : *rsc) {
-            if (kv.second > rsc_max) { rsc_max = kv.second; rsc_argmax = kv.first; }
-        }
-        if (rsc_argmax != top) return 5;
-        if (details[0].visit_share < params_.rsc_visit_share_floor) return 5;
-
-        std::vector<float> vals;
-        vals.reserve(rsc->size());
-        for (const auto& kv : *rsc) vals.push_back(kv.second);
-        std::sort(vals.begin(), vals.end(), std::greater<float>());
-        if ((vals[0] - vals[1]) < params_.rsc_margin) return 5;
-    }
-
-    // cond 6, stop-time only
-    const EsCheckinRow& last = es_window_.back();
-    if (last.dQ12 <= params_.es_tier1_dq12_floor) return 6;
-
-    // cond 7, stop-time only, veto: Qema has recently dropped and Q (the
-    // slow, large-N average) hasn't caught up to reflect it yet. STM-POV,
-    // same flip convention as the rest of the tree's Q/Qema comparisons.
-    const MCTSNode* r = root_.get();
-    const float flip = (r && r->board.white_to_move()) ? 1.0f : -1.0f;
-    if (flip * (last.Q1 - last.Qema1) >= params_.es_tier1_qema_veto) return 7;
-
-    return 0;
-}
-
-// Returns the first failing condition, 0 when every condition passes:
-// 1 jsd, 2 top-2 left the top-3, 3 RSC nominee not one of the top-2,
-// 4 nominee has the worst Qema, 5 nominee has the worst trend,
-// 8 = not enough check-ins in the window yet.
-int MCTSTree::tier2_check(const std::optional<std::unordered_map<std::string, float>>& rsc,
-                          const std::vector<ChildDetail>& details) {
-    const int n = params_.es_tier2_consec;
-    if (static_cast<int>(es_window_.size()) < n) return 8;
-
-    const size_t start = es_window_.size() - static_cast<size_t>(n);
-    const EsCheckinRow& last = es_window_.back();
-    if (last.top5_n < 2) return 8;
-    const std::string cur_top1 = last.top_uci();
-    const std::string cur_top2 = last.second_uci();
-
-    for (size_t i = start; i < es_window_.size(); ++i) {
-        const EsCheckinRow& c = es_window_[i];
-        if (c.jsd >= params_.es_tier2_jsd_thresh) return 1;
-        bool has1 = false, has2 = false;
-        for (int k = 0; k < std::min(3, c.top5_n); ++k) {
-            if (c.top5_uci[k] == cur_top1) has1 = true;
-            if (c.top5_uci[k] == cur_top2) has2 = true;
-        }
-        if (!has1 || !has2) return 2;
-    }
-
-    if (!rsc || details.size() < 2) return 3;
-
-    std::string nominee;
-    float nom_score = -std::numeric_limits<float>::infinity();
-    for (const auto& kv : *rsc) {
-        if (kv.second > nom_score) { nom_score = kv.second; nominee = kv.first; }
-    }
-    if (nominee != cur_top1 && nominee != cur_top2) return 3;
-
-    // Nominee must not have the worst Qema or worst trend (Qdelta_sign) of
-    // the up-to-rsc_top_n RSC candidates -- guards against quietly locking
-    // in a poorly-performing-but-recently-visited move. Qema is white-POV,
-    // Qdelta_sign is already STM-POV.
-    const MCTSNode* r = root_.get();
-    const float flip = (r && r->board.white_to_move()) ? 1.0f : -1.0f;
-    const ChildDetail* nom_detail = nullptr;
-    float worst_qema = std::numeric_limits<float>::infinity();
-    float worst_dq = std::numeric_limits<float>::infinity();
-    const int k = std::min<int>(params_.rsc_top_n, static_cast<int>(details.size()));
-    for (int i = 0; i < k; ++i) {
-        if (details[i].uci == nominee) nom_detail = &details[i];
-        worst_qema = std::min(worst_qema, flip * details[i].Qema);
-        worst_dq = std::min(worst_dq, details[i].Qdelta_sign);
-    }
-    if (!nom_detail) return 3;
-    if (flip * nom_detail->Qema <= worst_qema) return 4;
-    if (nom_detail->Qdelta_sign <= worst_dq) return 5;
-
-    return 0;
 }
 
 int MCTSTree::effective_mbs(int base, int start_cap) const {

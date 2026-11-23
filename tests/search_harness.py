@@ -64,9 +64,8 @@ def root_summary(tree):
 BASE = dict(c_puct=2.0, sims_max=1200, sims_min=300, dirichlet_eps=0.0,
             pruning_factor=1.2, fpu_reduction=0.2, vscale=1.0, vscale_gate_q=0.0)
 GOLDEN_CASES = [
-    ("start_es_off", START_FEN, dict(BASE, es_check_every=0)),
-    ("mid_es_off", MID_FEN, dict(BASE, es_check_every=0)),
-    ("mid_es_on", MID_FEN, dict(BASE, es_check_every=100)),
-    ("mid_vscale09", MID_FEN, dict(BASE, es_check_every=0, vscale=0.9)),
-    ("kpk_es_off", KPK_FEN, dict(BASE, es_check_every=0, sims_max=800)),
+    ("start_es_off", START_FEN, BASE),
+    ("mid_es_off", MID_FEN, BASE),
+    ("mid_vscale09", MID_FEN, dict(BASE, vscale=0.9)),
+    ("kpk_es_off", KPK_FEN, dict(BASE, sims_max=800)),
 ]

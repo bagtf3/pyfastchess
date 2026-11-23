@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(not os.path.isdir(CTRL_DIR), reason="no exported
 # controller on; agreement can't fire and locks are never extended unless a
 # test turns them on
 CTRL = dict(c_puct=2.0, sims_min=300, sims_max=1000, dirichlet_eps=0.0, fpu_reduction=0.2,
-            es_check_every=0, ctrl_enable=True, ctrl_record=True, ctrl_s_thresh=1.01,
+            ctrl_enable=True, ctrl_record=True, ctrl_s_thresh=1.01,
             ctrl_ext_sims=0)
 # every lock is extended (any D, any quality)
 EXTEND_ALWAYS = dict(ctrl_ext_sims=500, ctrl_ext_d_max=2.0, ctrl_ext_q0=2.0, ctrl_ext_slope=0.0)
@@ -111,7 +111,7 @@ def test_check_in_features_match_python_boundaries():
     # B: no controller; Python lands on each boundary, as the collector does
     pf.priors_cache_clear(); pf.raw_cache_clear()
     b = pf.MCTSTree(pf.Board(MID_FEN), c_puct=2.0, sims_min=300, sims_max=sims_max,
-                    dirichlet_eps=0.0, fpu_reduction=0.2, es_check_every=0)
+                    dirichlet_eps=0.0, fpu_reduction=0.2)
     b.reset_early_stop()
     state = {"boundary": 100, "rows": []}
 
@@ -232,11 +232,8 @@ def test_inherited_root_check_ins_follow_root_visits():
 
 
 def test_validation_errors(tmp_path):
-    with pytest.raises(ValueError, match="es_check_every"):
-        pf.MCTSTree(pf.Board(START_FEN), ctrl_enable=True, es_check_every=100)
     with pytest.raises(ValueError, match="ctrl_agree_consec"):
-        pf.MCTSTree(pf.Board(START_FEN), ctrl_enable=True, es_check_every=0,
-                    ctrl_agree_consec=0)
+        pf.MCTSTree(pf.Board(START_FEN), ctrl_enable=True, ctrl_agree_consec=0)
     bad = tmp_path / "bad.ctrl"
     shutil.copytree(CTRL_DIR, bad)
     meta = json.loads((bad / "meta.json").read_text())
@@ -250,7 +247,7 @@ def test_ctrl_enable_without_a_model_is_refused():
     # a fresh process, where no model has been loaded
     code = ("import pyfastchess as pf\n"
             "try:\n"
-            "    pf.MCTSTree(pf.Board(), ctrl_enable=True, es_check_every=0)\n"
+            "    pf.MCTSTree(pf.Board(), ctrl_enable=True)\n"
             "except ValueError as e:\n"
             "    print('refused:', e)\n")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

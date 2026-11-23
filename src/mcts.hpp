@@ -69,19 +69,16 @@ struct CollectResults {
 // qmm: qmm_force sends the next visit at a node to its new Qmm leader whenever
 //   the leading move changes (a mate must-visit always takes priority).
 //   qmm_gate is the completed backups a non-terminal child needs to join its
-//   parent's Qmm (0 and 1 both mean 1). qmm_gap_block vetoes a tier1/tier2
-//   early stop while the leader's STM gap (Qmm - Q) is below -qmm_gap_block.
+//   parent's Qmm (0 and 1 both mean 1).
 //   qmm_min_visits is the completed backups a node needs to track its own Qmm.
-// es: tiered early stop, checked every es_check_every sims. es_observe_only
-//   records would-stop without stopping; es_record_all records every check-in
-//   from the first.
 // spans: EMA span N gives alpha = 2 / (N + 1).
 // vscale: scales network values at PUCT selection only (stored stats stay
 //   raw; terminals keep full strength). With vscale_gate_q > 0 it applies
 //   only while the root's raw |Q| is above vscale_gate_q, else selection
 //   runs at 1; 0 applies it always.
 // ctrl: the search controller (controller.hpp), at every CTRL_CHECK_EVERY
-//   root visits; needs a two-head model and es_check_every 0. sims_max is
+//   root visits; needs a two-head model. Without it a search stops only at
+//   sims_max ("full"). sims_max is
 //   rounded up to a check-in and held at ctrl_min_stop or more, and no search
 //   stops below ctrl_min_stop. advance_root never reuses a subtree while it
 //   is on (not even the forced matelock reuse). Rules, at each check-in:
@@ -131,21 +128,7 @@ struct CollectResults {
     X(float, sharp_boost,              0.0f)                                \
     X(bool,  qmm_force,                false)                               \
     X(int,   qmm_gate,                 0)                                   \
-    X(float, qmm_gap_block,            0.0f)                                \
     X(int,   qmm_min_visits,           3)                                   \
-    X(int,   es_check_every,           100)                                 \
-    X(int,   es_tier1_consec,          3)                                   \
-    X(float, es_tier1_jsd_thresh,      0.005f)                              \
-    X(int,   es_tier2_consec,          5)                                   \
-    X(float, es_tier2_jsd_thresh,      0.0003f)                             \
-    X(float, es_tier1_dq12_floor,      -0.25f)                              \
-    X(float, es_tier1_qema_veto,       0.2f)                                \
-    X(bool,  es_observe_only,          false)                               \
-    X(bool,  es_record_all,            false)                               \
-    X(int,   rsc_top_n,                5)                                   \
-    X(int,   rsc_min_visits,           60)                                  \
-    X(float, rsc_visit_share_floor,    0.15f)                               \
-    X(float, rsc_margin,               0.05f)                               \
     X(bool,  ctrl_enable,              false)                               \
     X(int,   ctrl_min_stop,            300)                                 \
     X(float, ctrl_s_thresh,            0.95f)                               \
@@ -169,23 +152,14 @@ struct SearchParams {
     // Derived by MCTSTree::apply_params; outside SEARCH_PARAMS, so set_params
     // can't write them. Surfaced read-only by get_params.
     bool noise_on_ = false;           // dirichlet_eps > 0 and dirichlet_alpha > 0
-    bool es_on_ = false;              // es_check_every > 0
     bool sharp_on_ = false;           // sharp_boost > 0
     bool contempt_on_ = false;        // contempt_fight_c > 0
-    bool qmm_gap_block_on_ = false;   // qmm_gap_block > 0
     bool pruning_on_ = false;         // pruning_factor > 0
     bool descent_cap_on_ = false;     // tree_descent_cap > 0
 };
 
 #define SEARCH_FLAGS(X) \
-    X(noise_on_) X(es_on_) X(sharp_on_) X(contempt_on_) \
-    X(qmm_gap_block_on_) X(pruning_on_) X(descent_cap_on_)
-
-// First gap_block veto of an early stop this move, reset by advance_root.
-struct GapBlock {
-    int sims = 0;         // root visits at the first veto, 0 if none
-    std::string leader;   // most-visited root move at the first veto
-};
+    X(noise_on_) X(sharp_on_) X(contempt_on_) X(pruning_on_) X(descent_cap_on_)
 
 // ChildDetail — used for introspection / Python bindings
 struct ChildDetail {
@@ -217,63 +191,6 @@ struct PVItem {
     float P;       // parent's prior for this move
     float Q;       // child->Q (white-POV)
     float Qmm;     // child's Qmm (white-POV), its mean until Qmm is set
-};
-
-// One early-stop checkin. Recorded every es_check_every sims once sims_min
-// is reached. top5_* holds the current top-5-by-visits distribution (fewer
-// if the root has <5 children), used both as the JSD reference for the
-// *next* checkin and directly for tier1/tier2's top-1/2/3 reads. Keyed by
-// UCI string, matching ChildDetail -- root_child_details() already builds
-// one uci string per child every checkin, so this adds no new allocation
-// class, just a handful more short-lived copies.
-struct EsCheckinRow {
-    int sims = 0;
-    double jsd = 0.0;
-    int top5_n = 0;
-    std::array<std::string, 5> top5_uci{};
-    std::array<float, 5>       top5_share{};   // normalized over just these top5
-    int delta_12 = 0;
-    float dQ12 = 0.0f;    // STM-POV, (Q1-Q2) * flip
-    float Q1 = 0.0f;      // white-POV
-    float Qema1 = 0.0f;   // white-POV
-
-    const std::string& top_uci()    const { static const std::string e; return top5_n > 0 ? top5_uci[0] : e; }
-    const std::string& second_uci() const { static const std::string e; return top5_n > 1 ? top5_uci[1] : e; }
-    const std::string& third_uci()  const { static const std::string e; return top5_n > 2 ? top5_uci[2] : e; }
-};
-
-// Experiment-only: the full search state at one check-in, kept only while
-// es_record_all is on. Counts are totals for the move so far. tier1_fail /
-// tier2_fail are the first failing condition of each rule (0 = passed,
-// -1 = not evaluated: before sims_min, or a final row off a check-in).
-// es_* fields are NaN / -1 when the check-in had fewer than two children.
-struct CheckinSnapshot {
-    int sims = 0;                 // root visits, in-flight included
-    int n_done = 0;               // root completed backups
-    int64_t ns = 0;               // since the move started
-    // descents this move, by outcome
-    uint64_t tot_new = 0, tot_cached = 0, tot_terminal = 0, tot_blocked = 0;
-    int inflight = 0;             // leaves queued or awaiting NN eval
-
-    double jsd = std::numeric_limits<double>::quiet_NaN();
-    int delta_12 = -1;
-    float dQ12 = std::numeric_limits<float>::quiet_NaN();   // STM-POV
-    int tier1_fail = -1;
-    int tier2_fail = -1;
-    bool would_stop = false;
-    std::string reason;           // "tier1", "tier2" or ""
-    std::string pick;             // the move a stop here plays, when the rules pass
-    bool gap_veto = false;        // a would-stop vetoed by qmm_gap_block
-    std::string rsc_argmax;
-
-    float root_Q = 0.0f, root_Qmm = 0.0f;    // white-POV
-    float root_win = 0.0f, root_draw = 0.0f, root_loss = 0.0f;
-    float avg_depth = 0.0f;
-    int max_depth = 0;
-
-    std::vector<ChildDetail> children;   // visited root children, by N
-    std::vector<float> rcs;              // RSC score per child, NaN if none
-    int pv1_len = 0, pv2_len = 0;        // PV plies from the top-2 root children
 };
 
 // Forward decl
@@ -526,12 +443,6 @@ public:
     std::pair<float,int> depth_stats() const;
     std::vector<PVItem> principal_variation(int max_len = 24, const std::string& start_move = "") const;
 
-    // top_n / min_visits < 0 take rsc_top_n / rsc_min_visits from params
-    std::pair<
-        std::optional<std::unordered_map<std::string, float>>,
-        std::vector<ChildDetail>
-    > robust_selection_criteria(int top_n = -1, int min_visits = -1);
-
     // base up to min(start_cap, sims_max / 2), 2 * base past it;
     // start_cap <= 0 means no cap
     int effective_mbs(int base, int start_cap = 0) const;
@@ -546,20 +457,12 @@ public:
     static constexpr size_t kSharpDepths = 8;
     std::array<uint32_t, kSharpDepths> sharp_by_depth() const { return sharp_by_depth_; }
 
-    const GapBlock& gap_block() const { return gap_block_; }
-
-    // Tiered early-stop rule. Evaluated inside collect_many_leaves's own
-    // loop (not once per Python tick), so checkins land on exact sim
-    // multiples and can interrupt a mate-lock run.
+    // Stop state for this move: the "full" budget stop or a controller stop,
+    // checked inside collect_many_leaves's own loop so stops land on exact
+    // sim counts and can interrupt a mate-lock run.
     void reset_early_stop();
     bool es_tripped() const { return es_tripped_; }
     std::string es_stop_reason() const { return es_stop_reason_; }
-    const std::vector<EsCheckinRow>& es_debug_rows() const { return es_debug_rows_; }
-
-    // es_record_all snapshots this move. gather_stop_stats first adds a
-    // final snapshot when the search has moved past the last check-in.
-    const std::vector<CheckinSnapshot>& gather_stop_stats();
-    std::optional<CheckinSnapshot> latest_checkin() const;
 
     // Controller input for this check-in; advances the leader tracking and
     // the root-child visit snapshot. Needs the root expanded with priors.
@@ -618,7 +521,6 @@ private:
 
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
 
-    GapBlock gap_block_;
     int qmm_gate_visits() const { return std::max(1, params_.qmm_gate); }
     void on_qmm_new_best(MCTSNode* n);
 
@@ -637,19 +539,10 @@ private:
     float qema_a_ = 0.0f, qema_d_ = 1.0f;
     float qdelta_a_ = 0.0f, qdelta_d_ = 1.0f;
 
-    // Tiered early-stop state (per-instance, reset each move by
-    // reset_early_stop -- called from Python's advance()/reset_for_new_move())
+    // Stop state (per-instance, reset each move by reset_early_stop --
+    // called from Python's advance()/reset_for_new_move())
     bool es_tripped_ = false;
-    std::string es_stop_reason_;              // "", "full", "tier1", "tier2"
-    int  es_last_check_sims_ = 0;
-    // recording starts this early so the window is already full at sims_min
-    int  es_collect_start_ = 0;
-    std::vector<EsCheckinRow> es_window_;      // capped sliding window
-    std::vector<EsCheckinRow> es_debug_rows_;  // uncapped, full-move history
-
-    // es_record_all collection, reset with the early-stop state each move
-    static constexpr int kSnapshotPvMax = 64;
-    std::vector<CheckinSnapshot> es_snapshots_;
+    std::string es_stop_reason_;              // "", "full", "ctrl", "lock"
 
     // Search-controller tracking across this move's check-ins, reset with
     // the early-stop state.
@@ -701,19 +594,6 @@ private:
     // to k indices into node's ordered_children.
     std::vector<int> ranked_children(const MCTSNode* node, int k) const;
     void snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const;
-    uint64_t tot_new_ = 0, tot_cached_ = 0, tot_terminal_ = 0, tot_blocked_ = 0;
-    std::chrono::steady_clock::time_point move_start_ = std::chrono::steady_clock::now();
-    CheckinSnapshot take_snapshot(
-        int sims,
-        const std::optional<std::unordered_map<std::string, float>>& rsc,
-        const std::vector<ChildDetail>& details);
-
-    void evaluate_early_stop(int sims_done);
-    // first failing condition (0 = passed)
-    int tier1_check(const std::optional<std::unordered_map<std::string, float>>& rsc,
-                    const std::vector<ChildDetail>& details);
-    int tier2_check(const std::optional<std::unordered_map<std::string, float>>& rsc,
-                    const std::vector<ChildDetail>& details);
 
     // Backprop WDL along path (white-POV). Updates p_win/p_draw/p_loss and recomputes Q.
     // Visit increments happen during selection-time; backprop DOES NOT modify N.
