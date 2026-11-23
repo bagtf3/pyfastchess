@@ -32,3 +32,6 @@ Thumbs.db
 # If someone accidentally builds the extension in-tree
 src/pyfastchess/_core*.pyd
 src/pyfastchess/_core*.so
+
+# ONNX Runtime release (onnxruntime-win-x64-1.18.0), fetched locally; see README
+/third_party/
