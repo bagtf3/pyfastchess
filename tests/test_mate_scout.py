@@ -11,7 +11,7 @@ import pyfastchess as pf
 from search_harness import hashed_infer, run_search
 
 GAUNTLET = r"C:\Users\bryan\repos\pyfastchess\tests\data\gauntlet\games.pkl.gz"
-LIMITS = dict(nodes=200000, wide_plies=0, sparse_plies=9, loss=True)
+LIMITS = dict(nodes=200000, wide_plies=0, sparse_plies=9)
 
 
 def outcome(cb):
@@ -123,7 +123,7 @@ def test_mate_positions_sound():
 def test_no_mate_positions(wide, sparse):
     """False-positive probe: every ply where SF saw no mate, at aggressive
     settings. Any proof there must pass the verifier."""
-    lim = dict(nodes=200000, wide_plies=wide, sparse_plies=sparse, loss=True)
+    lim = dict(nodes=200000, wide_plies=wide, sparse_plies=sparse)
     for fen, moves, p in gauntlet_positions(lambda p: not p["mate_distance"]):
         cb, pb = boards(fen, moves)
         r = pf.mate_scout(pb, **lim)
@@ -131,7 +131,7 @@ def test_no_mate_positions(wide, sparse):
             assert verify(cb, pb, r, lim), (fen, moves, r)
     for fen in [chess.STARTING_FEN,
                 "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 9"]:
-        assert pf.mate_scout(pf.Board(fen), wide_plies=2, loss=True)["result"] == 0
+        assert pf.mate_scout(pf.Board(fen), wide_plies=2)["result"] == 0
 
 
 # white Kc6 Rh1, black Ka8: Kb6 Kb8 Rh8# is a mate in 2 with a quiet first move
@@ -153,13 +153,13 @@ def test_threefold_blocks_mate():
     """After Kb6 the only reply Kb8 is lost, unless the position after it has
     already been seen twice: then it is a threefold draw."""
     cb, pb = boards(KC6.format(0), ["c6b6"])
-    assert pf.mate_scout(pb, loss=True)["result"] == -1
+    assert pf.mate_scout(pb)["result"] == -1
     # the position after Kb8 twice, then back to KC6 without passing it
     kb8 = "1k6/8/1K6/8/8/8/8/7R w - - 0 1"
     hist = ["h1h2", "b8c8", "h2h1", "c8b8", "b6c6", "b8a8"]
     cb, pb = boards(kb8, hist + ["c6b6"])
     assert outcome(cb) is None
-    assert pf.mate_scout(pb, loss=True)["result"] == 0
+    assert pf.mate_scout(pb)["result"] == 0
     lim = dict(wide_plies=1, sparse_plies=4)
     cb, pb = boards(kb8, hist)
     r = pf.mate_scout(pb, **lim)
@@ -172,7 +172,7 @@ def test_search_integration():
     the network, proofs land in the mate cache, root proofs verify."""
     params = dict(c_puct=2.0, sims_max=200, sims_min=50, dirichlet_eps=0.0,
                   sticky_bounds=True, scout_enable=True, scout_gate=0.0,
-                  scout_nodes=5000, scout_sparse_plies=5, scout_loss=True)
+                  scout_nodes=5000, scout_sparse_plies=5)
     sent_proven = []
 
     def infer(keys, enc):

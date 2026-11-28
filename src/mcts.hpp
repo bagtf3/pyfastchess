@@ -105,8 +105,7 @@ struct CollectResults {
 // scout: the mate scout (scout.hpp) runs once on a fresh leaf whose parent's
 //   |Q| is at least scout_gate (0 = every leaf; the root always qualifies),
 //   and once per position while its priors-cache entry lives. scout_nodes,
-//   scout_wide_plies, scout_sparse_plies and scout_loss are the default
-//   ScoutLimits. A proof sets the leaf's bounds and goes into the mate cache;
+//   scout_wide_plies and scout_sparse_plies are the default ScoutLimits. A proof sets the leaf's bounds and goes into the mate cache;
 //   with sticky_bounds the leaf is then exact and never reaches the network,
 //   without it the leaf is evaluated as usual and only the bounds are kept.
 #define SEARCH_PARAMS(X)                                                    \
@@ -160,8 +159,7 @@ struct CollectResults {
     X(float, scout_gate,               0.75f)                               \
     X(int,   scout_nodes,              10000)                               \
     X(int,   scout_wide_plies,         0)                                   \
-    X(int,   scout_sparse_plies,       7)                                   \
-    X(bool,  scout_loss,               false)
+    X(int,   scout_sparse_plies,       7)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;

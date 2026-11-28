@@ -2250,7 +2250,6 @@ ScoutLimits MCTSTree::scout_limits() const {
     lim.nodes = params_.scout_nodes;
     lim.wide_plies = params_.scout_wide_plies;
     lim.sparse_plies = params_.scout_sparse_plies;
-    lim.loss = params_.scout_loss;
     return lim;
 }
 

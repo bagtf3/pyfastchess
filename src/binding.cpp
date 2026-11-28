@@ -983,12 +983,11 @@ PYBIND11_MODULE(_core, m) {
           }, py::arg("key"), "The mate cache entry for key, or None.");
 
           m.def("mate_scout", [](const backend::Board& b, int nodes, int wide_plies,
-                                 int sparse_plies, bool loss) {
+                                 int sparse_plies) {
                ScoutLimits lim;
                lim.nodes = nodes;
                lim.wide_plies = wide_plies;
                lim.sparse_plies = sparse_plies;
-               lim.loss = loss;
                const ScoutResult r = mate_scout(b, lim);
                py::dict d;
                d["result"] = r.result;
@@ -997,7 +996,7 @@ PYBIND11_MODULE(_core, m) {
                d["nodes"] = r.nodes;
                return d;
           }, py::arg("board"), py::arg("nodes") = 10000, py::arg("wide_plies") = 0,
-             py::arg("sparse_plies") = 7, py::arg("loss") = false,
+             py::arg("sparse_plies") = 7,
              "Mate scout on board (see scout.hpp). result is STM-POV: +1 mates "
              "in plies, -1 gets mated in plies, 0 no proof; move is the mating "
              "move or the longest defence.");

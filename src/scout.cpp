@@ -83,28 +83,17 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim) {
 
     Scout s(b, lim);
     s.budget = static_cast<uint64_t>(lim.nodes);
+    // a loss plays the escape found at d - 2, the longest; at d = 2, any move
     const int plies = lim.wide_plies + lim.sparse_plies;
-    for (int d = 1; d <= plies && !s.out; d += 2) {
-        if (s.attack(0, d)) {
-            r.result = 1;
+    uint16_t longest = tom.moves[0].move();
+    for (int d = 1; d <= plies && !s.out; ++d) {
+        if (d % 2 ? s.attack(0, d) : s.defend(0, d)) {
+            r.result = d % 2 ? 1 : -1;
             r.plies = d;
-            r.move = s.mate_move;
+            r.move = d % 2 ? s.mate_move : longest;
             break;
         }
-    }
-
-    // the escape found at d - 2 lasts longest; at the first depth, any move
-    if (!r.result && lim.loss && !s.out) {
-        uint16_t longest = tom.moves[0].move();
-        for (int d = 2; d <= plies && !s.out; d += 2) {
-            if (s.defend(0, d)) {
-                r.result = -1;
-                r.plies = d;
-                r.move = longest;
-                break;
-            }
-            longest = s.refuter;
-        }
+        if (d % 2 == 0) longest = s.refuter;
     }
     r.nodes = s.nodes;
     return r;
