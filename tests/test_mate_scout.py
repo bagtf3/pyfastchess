@@ -1,0 +1,207 @@
+"""Mate scout: every proof is checked by brute force in python-chess, which
+plays every defender reply and only the attacker's hinted move. Hints come
+from the scout, but a proof tree is sound however its moves were found."""
+import gzip
+import pickle
+
+import chess
+import pytest
+
+import pyfastchess as pf
+from search_harness import hashed_infer, run_search
+
+GAUNTLET = r"C:\Users\bryan\repos\pyfastchess\tests\data\gauntlet\games.pkl.gz"
+LIMITS = dict(nodes=200000, wide_plies=0, sparse_plies=9, loss=True)
+
+
+def outcome(cb):
+    """Terminal value for the side to move, in the order the C++ uses:
+    -1 mated, 0 draw, None not over."""
+    if cb.halfmove_clock >= 100:
+        return -1 if cb.is_checkmate() else 0
+    if cb.is_insufficient_material() or cb.is_repetition(3):
+        return 0
+    if cb.is_checkmate():
+        return -1
+    if cb.is_stalemate():
+        return 0
+    return None
+
+
+class Verifier:
+    """cb and pb hold the same position and history."""
+
+    def __init__(self, cb, pb, limits):
+        self.cb, self.pb, self.limits = cb, pb, limits
+        self.nodes = 0
+
+    def push(self, uci):
+        self.cb.push_uci(uci)
+        assert self.pb.push_uci(uci)
+        self.nodes += 1
+
+    def pop(self):
+        self.cb.pop()
+        self.pb.unmake()
+
+    def hint(self, left):
+        """A mating move within left plies: the scout's, then full width."""
+        for lim in (self.limits, dict(nodes=2000000, wide_plies=left)):
+            r = pf.mate_scout(self.pb, **lim)
+            if r["result"] == 1 and r["plies"] <= left:
+                return r["move"]
+        return None
+
+    def attack(self, left, move=None):
+        if outcome(self.cb) is not None or left < 1:
+            return False
+        if move is None:
+            move = self.hint(left)
+            if move is None:
+                return False
+        if chess.Move.from_uci(move) not in self.cb.legal_moves:
+            return False
+        self.push(move)
+        ok = self.defend(left - 1)
+        self.pop()
+        return ok
+
+    def defend(self, left):
+        o = outcome(self.cb)
+        if o is not None:
+            return o == -1
+        for m in list(self.cb.legal_moves):
+            self.push(m.uci())
+            ok = self.attack(left - 1)
+            self.pop()
+            if not ok:
+                return False
+        return True
+
+
+def boards(init_fen, moves):
+    cb, pb = chess.Board(init_fen), pf.Board(init_fen)
+    for m in moves:
+        cb.push_uci(m)
+        assert pb.push_uci(m)
+    return cb, pb
+
+
+def verify(cb, pb, r, limits=LIMITS):
+    """True when the scout result r for this position is a sound proof."""
+    v = Verifier(cb, pb, limits)
+    if r["result"] == 1:
+        return v.attack(r["plies"], r["move"])
+    return v.defend(r["plies"])
+
+
+def gauntlet_positions(pred):
+    with gzip.open(GAUNTLET, "rb") as f:
+        games = pickle.load(f)["games"]
+    for g in games:
+        for p in g["plies"]:
+            if pred(p):
+                yield g["init_fen"], g["moves"][:p["ply"]], p
+
+
+def is_mate_ply(p):
+    return bool(p["mate_distance"]) or bool(p["xc0_mate_distance"])
+
+
+def test_mate_positions_sound():
+    proofs = 0
+    for fen, moves, p in gauntlet_positions(is_mate_ply):
+        cb, pb = boards(fen, moves)
+        r = pf.mate_scout(pb, **LIMITS)
+        if r["result"]:
+            proofs += 1
+            assert verify(cb, pb, r), (fen, moves, r)
+    assert proofs > 0
+
+
+def test_no_mate_positions():
+    """No proof where SF and xc0 saw none, except one the verifier confirms."""
+    for fen, moves, p in gauntlet_positions(lambda p: not is_mate_ply(p)):
+        cb, pb = boards(fen, moves)
+        r = pf.mate_scout(pb, nodes=20000, sparse_plies=7, loss=True)
+        if r["result"]:
+            assert verify(cb, pb, r), (fen, moves, r)
+    for fen in [chess.STARTING_FEN,
+                "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 9"]:
+        assert pf.mate_scout(pf.Board(fen), wide_plies=2, loss=True)["result"] == 0
+
+
+# white Kc6 Rh1, black Ka8: Kb6 Kb8 Rh8# is a mate in 2 with a quiet first move
+KC6 = "k7/8/2K5/8/8/8/8/7R w - - {} 80"
+
+
+@pytest.mark.parametrize("hmc, plies", [(0, 3), (97, 3), (98, 0)])
+def test_fifty_move_rule(hmc, plies):
+    """At hmc 97 the mate lands on ply 100 and counts; at 98 the defender's
+    reply reaches 100 first and draws."""
+    cb, pb = chess.Board(KC6.format(hmc)), pf.Board(KC6.format(hmc))
+    r = pf.mate_scout(pb, wide_plies=1, sparse_plies=2)
+    assert r["plies"] == plies
+    if plies:
+        assert verify(cb, pb, r, dict(wide_plies=1, sparse_plies=2))
+
+
+def test_threefold_blocks_mate():
+    """After Kb6 the only reply Kb8 is lost, unless the position after it has
+    already been seen twice: then it is a threefold draw."""
+    cb, pb = boards(KC6.format(0), ["c6b6"])
+    assert pf.mate_scout(pb, loss=True)["result"] == -1
+    # the position after Kb8 twice, then back to KC6 without passing it
+    kb8 = "1k6/8/1K6/8/8/8/8/7R w - - 0 1"
+    hist = ["h1h2", "b8c8", "h2h1", "c8b8", "b6c6", "b8a8"]
+    cb, pb = boards(kb8, hist + ["c6b6"])
+    assert outcome(cb) is None
+    assert pf.mate_scout(pb, loss=True)["result"] == 0
+    lim = dict(wide_plies=1, sparse_plies=4)
+    cb, pb = boards(kb8, hist)
+    r = pf.mate_scout(pb, **lim)
+    assert r["result"] == 1 and r["move"] != "c6b6"
+    assert verify(cb, pb, r, lim)
+
+
+def test_search_integration():
+    """Scout + sticky bounds over real positions: proven leaves never reach
+    the network, proofs land in the mate cache, root proofs verify."""
+    params = dict(c_puct=2.0, sims_max=200, sims_min=50, dirichlet_eps=0.0,
+                  sticky_bounds=True, scout_enable=True, scout_gate=0.0,
+                  scout_nodes=5000, scout_sparse_plies=5, scout_loss=True)
+    sent_proven = []
+
+    def infer(keys, enc):
+        for k in keys.tolist():
+            e = pf.mate_cache_lookup(int(k))
+            if e is not None and e["lo"] == e["hi"]:
+                sent_proven.append(k)
+        return hashed_infer(keys, enc)
+
+    picked = list(gauntlet_positions(lambda p: is_mate_ply(p) or "check" in p["tags"]))
+    proofs = root_proofs = 0
+    for fen, moves, p in picked[::max(1, len(picked) // 200)]:
+        cb, pb = boards(fen, moves)
+        if outcome(cb) is not None:
+            continue
+        tree = pf.MCTSTree(pb, **params)
+        pf.priors_cache_clear()
+        pf.mate_cache_clear()
+        pf.raw_cache_clear()
+        sent_proven.clear()
+        root_key = tree.root().zobrist
+        run_search(fen, params, infer=infer, tree=tree)
+        assert all(k == root_key for k in sent_proven), (fen, moves)
+        s = tree.get_scout_stats()
+        proofs += s["wins"] + s["losses"]
+        if s["wins"] + s["losses"]:
+            assert pf.mate_cache_stats()["size"] > 0
+        root = tree.root()
+        if root.lo == root.hi != 0:
+            root_proofs += 1
+            win = (root.lo > 0) == cb.turn
+            r = {"result": 1 if win else -1, "plies": root.end_plies,
+                 "move": root.proof_move}
+            assert verify(cb, pb, r), (fen, moves, r)
+    assert proofs > 0 and root_proofs > 0
