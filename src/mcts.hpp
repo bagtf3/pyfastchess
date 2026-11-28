@@ -483,9 +483,9 @@ public:
     // (Board::cache_key), so a repeated position gets its own NN eval instead
     // of the first occurrence's. rep < 0 scans for it.
     uint64_t node_key(const backend::Board& b, int rep = -1) const;
-    // Copies the mate cache's bounds for key onto node when its proof_sig
-    // matches the node's history; false when the mate cache has no entry.
-    static bool load_bounds(MCTSNode* node, uint64_t key);
+    // Copies a priors-cache entry's bounds onto node when its proof_sig
+    // matches the node's history.
+    static void load_bounds(MCTSNode* node, const CacheEntry& e);
 
     // Boost-decided selections this move, bucketed by the depth of the node
     // doing the selecting (0 = root). Last bucket collects everything deeper.

@@ -33,6 +33,12 @@ target_include_directories(pyfastchess._core PRIVATE
 )
 
 target_compile_features(pyfastchess._core PRIVATE cxx_std_17)
+
+# 32-bit proof signatures in the priors cache (56-byte CacheEntry)
+option(PF_PROOF_SIG32 "Store 32-bit proof signatures" OFF)
+if (PF_PROOF_SIG32)
+  target_compile_definitions(pyfastchess._core PRIVATE PF_PROOF_SIG32)
+endif()
 if (MSVC)
   target_compile_options(pyfastchess._core PRIVATE /permissive- /Zc:__cplusplus /arch:AVX2)
 endif()

@@ -47,8 +47,14 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
     std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it != map_.end()) {
-        // replace existing entry (move assignment)
-        it->second.first = std::move(entry);
+        // replace existing entry (move assignment), keeping its bounds
+        CacheEntry& old = it->second.first;
+        entry.lo = old.lo;
+        entry.hi = old.hi;
+        entry.end_plies = old.end_plies;
+        entry.proof_move = old.proof_move;
+        entry.proof_sig = old.proof_sig;
+        old = std::move(entry);
         touch(it->second.second);
         return;
     }
@@ -64,10 +70,29 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
     }
 }
 
-void Cache::set_has_bounds(uint64_t key, bool has_bounds) {
+void Cache::set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
+                       int16_t end_plies, uint16_t proof_move) {
     std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
-    if (it != map_.end()) it->second.first.has_bounds = has_bounds;
+    if (it == map_.end()) {
+        order_.push_back(key);
+        it = map_.emplace(key, std::make_pair(CacheEntry{},
+                                              std::prev(order_.end()))).first;
+        if (map_.size() > max_size_) {
+            uint64_t old_key = order_.front();
+            order_.pop_front();
+            map_.erase(old_key);
+            ++evictions_;
+        }
+    } else {
+        touch(it->second.second);
+    }
+    CacheEntry& e = it->second.first;
+    e.lo = lo;
+    e.hi = hi;
+    e.end_plies = end_plies;
+    e.proof_move = proof_move;
+    e.proof_sig = static_cast<ProofSig>(sig);
 }
 
 void Cache::clear() {
@@ -96,55 +121,3 @@ size_t Cache::capacity() const { return max_size_; }
 size_t Cache::evictions() const { std::lock_guard<std::mutex> g(mutex_); return evictions_; }
 size_t Cache::queries() const { std::lock_guard<std::mutex> g(mutex_); return queries_; }
 size_t Cache::hits() const { std::lock_guard<std::mutex> g(mutex_); return hits_; }
-
-MateCache::MateCache(size_t max_size) : max_size_(max_size) {
-    map_.reserve(max_size_);
-}
-
-bool MateCache::lookup(uint64_t key, MateEntry& out) {
-    std::lock_guard<std::mutex> g(mutex_);
-    ++queries_;
-    auto it = map_.find(key);
-    if (it == map_.end()) return false;
-    out = it->second.first;
-    order_.splice(order_.end(), order_, it->second.second);
-    ++hits_;
-    return true;
-}
-
-bool MateCache::contains(uint64_t key) const {
-    std::lock_guard<std::mutex> g(mutex_);
-    return map_.count(key) != 0;
-}
-
-void MateCache::insert(uint64_t key, const MateEntry& entry) {
-    std::lock_guard<std::mutex> g(mutex_);
-    auto it = map_.find(key);
-    if (it != map_.end()) {
-        it->second.first = entry;
-        order_.splice(order_.end(), order_, it->second.second);
-        return;
-    }
-    order_.push_back(key);
-    map_[key] = { entry, std::prev(order_.end()) };
-    if (map_.size() > max_size_) {
-        map_.erase(order_.front());
-        order_.pop_front();
-        ++evictions_;
-    }
-}
-
-void MateCache::clear() {
-    std::lock_guard<std::mutex> g(mutex_);
-    map_.clear();
-    order_.clear();
-    evictions_ = 0;
-    queries_ = 0;
-    hits_ = 0;
-}
-
-size_t MateCache::size() const { std::lock_guard<std::mutex> g(mutex_); return map_.size(); }
-size_t MateCache::capacity() const { return max_size_; }
-size_t MateCache::evictions() const { std::lock_guard<std::mutex> g(mutex_); return evictions_; }
-size_t MateCache::queries() const { std::lock_guard<std::mutex> g(mutex_); return queries_; }
-size_t MateCache::hits() const { std::lock_guard<std::mutex> g(mutex_); return hits_; }

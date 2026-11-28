@@ -944,19 +944,6 @@ PYBIND11_MODULE(_core, m) {
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
 
-          m.def("mate_cache_stats", []() {
-               CacheStats s = mate_cache_stats();
-               py::dict d;
-               d["size"] = s.size;
-               d["capacity"] = s.capacity;
-               d["evictions"] = s.evictions;
-               d["queries"] = s.queries;
-               d["hits"] = s.hits;
-               return d;
-          });
-
-          m.def("mate_cache_clear", []() { mate_cache_clear(); });
-
           m.attr("BOARD_FEATURE_NAMES") = std::vector<std::string>{
                "hmc", "reps", "fullmove", "last_capture",
                "legal", "captures", "checks", "pawn_pushes", "king_moves", "in_check",
