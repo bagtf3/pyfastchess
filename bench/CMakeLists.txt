@@ -1,6 +1,6 @@
 # Standalone C++ bench for MCTSTree, outside the wheel build. Builds against
 # any checkout's sources, so the same bench runs on two revisions:
-#   cmake -S bench -B <dir> -DPFC_ROOT=<checkout> [-DBENCH_NEW=ON] [-DWALK_CHECK=ON]
+#   cmake -S bench -B <dir> -DPFC_ROOT=<checkout> [-DBENCH_NEW=ON [-DBENCH_STAGE2=ON]] [-DWALK_CHECK=ON]
 #   cmake --build <dir> --config Release
 cmake_minimum_required(VERSION 3.18)
 project(mcts_bench LANGUAGES CXX)
@@ -8,6 +8,7 @@ project(mcts_bench LANGUAGES CXX)
 set(PFC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "checkout whose src/ to build")
 set(ORT_ROOT "${PFC_ROOT}/third_party/onnxruntime" CACHE PATH "ONNX Runtime release directory")
 option(BENCH_NEW "sources keep no board per node" OFF)
+option(BENCH_STAGE2 "leaf tokens are written during the descent" OFF)
 option(WALK_CHECK "check the walk board after every descent" OFF)
 
 add_executable(mcts_bench
@@ -17,6 +18,7 @@ add_executable(mcts_bench
     ${PFC_ROOT}/src/cache.cpp
     ${PFC_ROOT}/src/singleton_registry.cpp
     ${PFC_ROOT}/src/controller.cpp
+    ${PFC_ROOT}/src/scout.cpp
 )
 target_include_directories(mcts_bench PRIVATE
     ${PFC_ROOT}/vendor ${PFC_ROOT}/src "${ORT_ROOT}/include")
@@ -24,6 +26,9 @@ target_link_libraries(mcts_bench PRIVATE "${ORT_ROOT}/lib/onnxruntime.lib" psapi
 target_compile_features(mcts_bench PRIVATE cxx_std_17)
 if (BENCH_NEW)
   target_compile_definitions(mcts_bench PRIVATE BENCH_NEW)
+endif()
+if (BENCH_STAGE2)
+  target_compile_definitions(mcts_bench PRIVATE BENCH_STAGE2)
 endif()
 if (WALK_CHECK)
   target_compile_definitions(mcts_bench PRIVATE MCTS_WALK_CHECK)

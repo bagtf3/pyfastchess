@@ -102,11 +102,12 @@ struct CollectResults {
 //   selection skips proven-lost children, and a proven root plays and sends
 //   every visit to its proof_move; the stop rules still end the search.
 //   Bounds and proof moves are tracked, and cached, either way.
-// scout: the mate scout (scout.hpp) runs once on a fresh leaf whose parent's
-//   |Q| is at least scout_gate (0 = every leaf; the root always qualifies),
-//   and once per position while its priors-cache entry lives. scout_nodes,
-//   scout_wide_plies, scout_sparse_plies and scout_time_us are the default
-//   ScoutLimits. A proof sets the leaf's bounds and its priors-cache entry;
+// scout: the mate scout (scout.hpp) is on when scout_wide_plies +
+//   scout_sparse_plies > 0. It runs once on a fresh leaf whose parent's |Q|
+//   is at least scout_gate (0 = every leaf; the root always qualifies), and
+//   not again on a position its priors-cache entry marks scouted with no
+//   proof. scout_nodes (0 = no cap), scout_wide_plies, scout_sparse_plies
+//   and scout_time_us (0 = no cap) are the default ScoutLimits. A proof sets the leaf's bounds and its priors-cache entry;
 //   with sticky_bounds the leaf is then exact and never reaches the network,
 //   without it the leaf is evaluated as usual and only the bounds are kept.
 #define SEARCH_PARAMS(X)                                                    \
@@ -156,11 +157,10 @@ struct CollectResults {
     X(bool,  ctrl_record,              false)                               \
     X(bool,  checkin_break,            false)                               \
     X(bool,  sticky_bounds,            false)                               \
-    X(bool,  scout_enable,             false)                               \
     X(float, scout_gate,               0.75f)                               \
-    X(int,   scout_nodes,              10000)                               \
+    X(int,   scout_nodes,              0)                                   \
     X(int,   scout_wide_plies,         0)                                   \
-    X(int,   scout_sparse_plies,       7)                                   \
+    X(int,   scout_sparse_plies,       0)                                   \
     X(int,   scout_time_us,            0)
 
 struct SearchParams {
@@ -175,10 +175,12 @@ struct SearchParams {
     bool contempt_on_ = false;        // contempt_fight_c > 0
     bool pruning_on_ = false;         // pruning_factor > 0
     bool descent_cap_on_ = false;     // tree_descent_cap > 0
+    bool scout_on_ = false;           // scout_wide_plies + scout_sparse_plies > 0
 };
 
 #define SEARCH_FLAGS(X) \
-    X(noise_on_) X(sharp_on_) X(contempt_on_) X(pruning_on_) X(descent_cap_on_)
+    X(noise_on_) X(sharp_on_) X(contempt_on_) X(pruning_on_) X(descent_cap_on_) \
+    X(scout_on_)
 
 // ChildDetail — used for introspection / Python bindings
 struct ChildDetail {
@@ -484,7 +486,13 @@ public:
     struct WorkItem {
         MCTSNode* node = nullptr;
         uint32_t epoch = 0;
+        int32_t row = -1;   // the leaf's history tokens in enc_rows_; -1 = none
     };
+
+    // History tokens (HISTORY_K) are written for each new leaf during its
+    // descent and handed out by popped_tokens after pop_pending_to_inflight.
+    // Tokens of the i-th node the last pop returned; null if it has none.
+    const uint8_t* popped_tokens(size_t i) const;
 
     uint32_t epoch() const { return tree_epoch_; }
     uint32_t tree_epoch_ = 1;
@@ -602,6 +610,15 @@ private:
     backend::Board walk_;
     std::vector<uint16_t> walk_moves_;   // with_board's path, leaf first
     void check_walk() const;
+
+    // Leaf history tokens, one row of HISTORY_WIDTH per leaf: rows of
+    // pending leaves, and the rows the last pop handed out.
+    std::vector<uint8_t> enc_rows_;
+    std::vector<uint8_t> enc_popped_;
+    std::vector<int32_t> popped_rows_;   // per popped node
+    // the row the last descent wrote, claimed by queue_pending for that leaf
+    MCTSNode* enc_leaf_ = nullptr;
+    int32_t enc_leaf_row_ = -1;
     std::atomic<uint64_t> orphan_nodes_{0};
 
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};

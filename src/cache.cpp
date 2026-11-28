@@ -32,7 +32,8 @@ const CacheEntry* Cache::lookup_ptr(uint64_t key) {
         return nullptr;
     }
 
-    ++hits_;
+    // a bounds-only entry is a priors miss
+    if (!it->second.first.priors.empty()) ++hits_;
 
     // move to MRU end in place — splice relinks the existing list node,
     // no alloc/free, and the stored iterator stays valid (same node).
@@ -89,6 +90,8 @@ void Cache::set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
         touch(it->second.second);
     }
     CacheEntry& e = it->second.first;
+    // a weaker bound from a tree that has not seen the proof keeps the proof
+    if (e.lo == e.hi && lo != hi && e.proof_sig == static_cast<ProofSig>(sig)) return;
     e.lo = lo;
     e.hi = hi;
     e.end_plies = end_plies;

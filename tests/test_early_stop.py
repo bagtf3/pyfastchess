@@ -65,7 +65,7 @@ def run_search(fen, infer_fn, sim_budget=4000, batch=8, max_fastpath=1024,
             break
         sims += got
 
-        keys_np, enc_np = forest.get_all_history_tokens(HISTORY_K)
+        keys_np, enc_np = forest.get_all_history_tokens()
         if len(keys_np):
             policy, wdl = infer_fn(keys_np, enc_np)
             pf.raw_cache_bulk_insert_np(keys_np, wdl, policy)

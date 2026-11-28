@@ -84,10 +84,10 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim) {
     const auto t0 = std::chrono::steady_clock::now();
     ScoutResult r;
     const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
-    if (tom.terminal_value || lim.nodes < 1) return r;
+    if (tom.terminal_value) return r;
 
     Scout s(b, lim);
-    s.budget = static_cast<uint64_t>(lim.nodes);
+    s.budget = lim.nodes > 0 ? static_cast<uint64_t>(lim.nodes) : UINT64_MAX;
     s.timed = lim.time_us > 0;
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
     // a loss plays the escape found at d - 2, the longest; at d = 2, any move

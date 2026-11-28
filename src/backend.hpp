@@ -40,6 +40,17 @@ std::vector<uint8_t> board_to_lc0_features(const Board& b);
 // counts (K), then castling state (0..15), side-to-move, and raw halfmove clock.
 std::vector<int16_t> board_to_history_tokens(const Board& b, int K);
 
+// The history length the model is built for; the tree and the forest gather
+// encode with it.
+constexpr int HISTORY_K = 6;
+constexpr size_t HISTORY_WIDTH = static_cast<size_t>(HISTORY_K) * 65 + 3;
+
+// board_to_history_tokens(b, HISTORY_K) as uint8, which holds every value
+// (tokens 0..14, flags 0/1, castling 0..15, side 0/1, halfmove clock 0..255),
+// written to out. Reads the history frames by unmaking b in place; b ends as
+// it started.
+void history_tokens_inplace(Board& b, uint8_t* out);
+
 static constexpr size_t MOVE_TO_BASE = 64;           // base 64 dest squares
 static constexpr size_t NUM_UNDERPROMOS = 3;         // LC0 promo region: Q, R, B (knight = bare move)
 static constexpr size_t MOVE_TO_WIDTH = MOVE_TO_BASE + NUM_UNDERPROMOS; // 67

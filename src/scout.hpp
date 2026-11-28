@@ -16,7 +16,8 @@
 // of either emits only a proof it had already completed. The clock is read
 // every kClockEvery nodes.
 struct ScoutLimits {
-    int nodes = 0;          // positions pushed, over every depth and direction
+    int nodes = 0;          // positions pushed, over every depth and direction;
+                            // 0 = no cap
     int wide_plies = 0;
     int sparse_plies = 0;
     int time_us = 0;        // 0 = no time limit

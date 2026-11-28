@@ -171,7 +171,7 @@ def test_search_integration():
     """Scout + sticky bounds over real positions: proven leaves never reach
     the network, root proofs land in the priors cache and verify."""
     params = dict(c_puct=2.0, sims_max=200, sims_min=50, dirichlet_eps=0.0,
-                  sticky_bounds=True, scout_enable=True, scout_gate=0.0,
+                  sticky_bounds=True, scout_gate=0.0,
                   scout_nodes=5000, scout_sparse_plies=5)
     sent_proven = []
 
@@ -231,18 +231,19 @@ def test_time_limit():
 
 @pytest.mark.parametrize("sticky", [True, False])
 def test_scouted_leaf_is_exact(sticky):
-    """KC6 with a 2-ply scout: the root mate in 2 is out of reach, but the
-    child after Kb6 (black mated in 2 plies) is proven when it is expanded.
-    The bounds move up either way; only with sticky_bounds does the child
-    back up exactly."""
+    """KC6 with a 2-ply scout: the root mate in 2 is out of reach, but a
+    child where black is mated in 2 plies is proven when it is expanded and
+    proves the root. The bounds move up either way; only with sticky_bounds
+    does the child back up exactly."""
     params = dict(c_puct=2.0, sims_max=400, sims_min=200, dirichlet_eps=0.0,
-                  sticky_bounds=sticky, scout_enable=True, scout_gate=0.0,
+                  sticky_bounds=sticky, scout_gate=0.0,
                   scout_wide_plies=0, scout_sparse_plies=2)
     tree = run_search(KC6.format(0), params)
-    kids = {cd.uci: cd for cd in tree.root_child_details()}
-    kb6 = kids["c6b6"]
-    assert kb6.N > 0 and kb6.lo == kb6.hi == 1 and kb6.end_plies == 2
     root = tree.root()
     assert root.lo == root.hi == 1 and root.end_plies == 3
-    assert root.proof_move == "c6b6"
-    assert (abs(abs(kb6.Q) - 1.0) < 1e-6) == sticky
+    kid = {cd.uci: cd for cd in tree.root_child_details()}[root.proof_move]
+    assert kid.N > 0 and kid.lo == kid.hi == 1 and kid.end_plies == 2
+    assert (abs(abs(kid.Q) - 1.0) < 1e-6) == sticky
+    cb, pb = chess.Board(KC6.format(0)), pf.Board(KC6.format(0))
+    r = {"result": 1, "plies": root.end_plies, "move": root.proof_move}
+    assert verify(cb, pb, r)

@@ -1178,13 +1178,14 @@ static constexpr int16_t HT_PAD = 14;
 // ownership FROZEN to the current STM (us_col + flip passed in, not recomputed), so
 // history frames stay spatially aligned with the current position. Bare king; EP is
 // an in-band token on its (flipped) square.
+template <class T>
 static void write_frame_tokens(const chess::Board& rb, chess::Color us_col,
-                               bool flip, int16_t* out) {
+                               bool flip, T* out) {
     using Color = chess::Color;
     using PieceType = chess::PieceType;
     using Square = chess::Square;
 
-    std::fill(out, out + 64, static_cast<int16_t>(0));   // empty
+    std::fill(out, out + 64, static_cast<T>(0));   // empty
 
     static const PieceType PT[6] = {
         PieceType::PAWN, PieceType::KNIGHT, PieceType::BISHOP,
@@ -1193,7 +1194,7 @@ static void write_frame_tokens(const chess::Board& rb, chess::Color us_col,
     for (int p = 0; p < 6; ++p) {
         for (Color col : { Color::WHITE, Color::BLACK }) {
             const int base = (col == us_col) ? 0 : HT_THEM_BASE;
-            const int16_t token = static_cast<int16_t>(base + p + 1);  // 1..6 / 7..12
+            const T token = static_cast<T>(base + p + 1);  // 1..6 / 7..12
             uint64_t bb = rb.pieces(PT[p], col).getBits();
             while (bb) {
                 int sq = ctzll_u64(bb);
@@ -1207,7 +1208,7 @@ static void write_frame_tokens(const chess::Board& rb, chess::Color us_col,
     if (ep != Square::NO_SQ) {
         int idx = ep.index();
         if (flip) idx ^= 56;
-        out[idx] = HT_EP;
+        out[idx] = static_cast<T>(HT_EP);
     }
 }
 
@@ -1234,33 +1235,36 @@ static void write_frame_tokens(const chess::Board& rb, chess::Color us_col,
 // frames strictly inside the window (f < H) can have a prior occurrence -- frame H
 // sits right after the irreversible move (its own hmc 0) and is always 0. This
 // skips guaranteed-false is_repetition() calls without dropping any real repeat.
-std::vector<int16_t> board_to_history_tokens(const Board& b, int K) {
-    std::vector<int16_t> out(static_cast<size_t>(K) * 64 + K + 3, 0);
+// Frames f..K-1 of b's history, unmaking b one move per frame and pushing
+// each move back once the older frames are written.
+template <class T>
+static void history_frames(Board& b, int f, int K, int H, chess::Color us_col,
+                           bool flip, T* out) {
+    T* rep = out + static_cast<size_t>(K) * 64;
+    write_frame_tokens(b.raw_board(), us_col, flip, out + static_cast<size_t>(f) * 64);
+    rep[f] = static_cast<T>((H >= 2 && f < H && b.is_repetition(1)) ? 1 : 0);
+    if (f + 1 >= K) return;
+    const std::optional<chess::Move> m = b.last_move();
+    if (!m || !b.unmake()) {
+        std::fill(out + static_cast<size_t>(f + 1) * 64, out + static_cast<size_t>(K) * 64,
+                  static_cast<T>(HT_PAD));
+        std::fill(rep + f + 1, rep + K, static_cast<T>(0));
+        return;
+    }
+    history_frames(b, f + 1, K, H, us_col, flip, out);
+    b.push_packed(m->move());
+}
 
+// Writes board_to_history_tokens' K*64 + K + 3 values to out. b ends as it
+// started.
+template <class T>
+static void write_history_tokens(Board& b, int K, T* out) {
     const chess::Board& cur = b.raw_board();
     const bool stm_is_white  = (cur.sideToMove() == chess::Color::WHITE);
     const bool flip          = !stm_is_white;
     const chess::Color us_col  = cur.sideToMove();
     const chess::Color opp_col = stm_is_white ? chess::Color::BLACK : chess::Color::WHITE;
     const int H = static_cast<int>(cur.halfMoveClock());
-
-    int16_t* rep = out.data() + static_cast<size_t>(K) * 64;
-
-    Board tmp = b;
-    bool alive = true;
-    for (int f = 0; f < K; ++f) {
-        if (f > 0 && (!alive || !tmp.unmake())) alive = false;
-        int16_t* frame = out.data() + static_cast<size_t>(f) * 64;
-        if (alive) {
-            write_frame_tokens(tmp.raw_board(), us_col, flip, frame);
-            rep[f] = (H >= 2 && f < H)
-                ? static_cast<int16_t>(tmp.is_repetition(1) ? 1 : 0)
-                : 0;
-        } else {
-            std::fill(frame, frame + 64, HT_PAD);
-            rep[f] = 0;
-        }
-    }
 
     using CRSide = chess::Board::CastlingRights::Side;
     const auto crr = cur.castlingRights();
@@ -1270,12 +1274,23 @@ std::vector<int16_t> board_to_history_tokens(const Board& b, int K) {
     cast |= crr.has(opp_col, CRSide::KING_SIDE)  ? 4 : 0;   // them kingside
     cast |= crr.has(opp_col, CRSide::QUEEN_SIDE) ? 8 : 0;   // them queenside
 
-    int16_t* meta = rep + K;
-    meta[0] = static_cast<int16_t>(cast);
-    meta[1] = static_cast<int16_t>(stm_is_white ? 0 : 1);
-    meta[2] = static_cast<int16_t>(H);
+    if (K > 0) history_frames(b, 0, K, H, us_col, flip, out);
 
+    T* meta = out + static_cast<size_t>(K) * 64 + K;
+    meta[0] = static_cast<T>(cast);
+    meta[1] = static_cast<T>(stm_is_white ? 0 : 1);
+    meta[2] = static_cast<T>(H);
+}
+
+std::vector<int16_t> board_to_history_tokens(const Board& b, int K) {
+    std::vector<int16_t> out(static_cast<size_t>(K) * 64 + K + 3, 0);
+    Board tmp = b;
+    write_history_tokens(tmp, K, out.data());
     return out;
+}
+
+void history_tokens_inplace(Board& b, uint8_t* out) {
+    write_history_tokens(b, HISTORY_K, out);
 }
 
 namespace {

@@ -79,7 +79,7 @@ def stepwise(tree, on_return, sims_max):
         if tree.es_tripped:
             break
         on_return(tree)
-        keys, enc = forest.get_all_history_tokens(6)
+        keys, enc = forest.get_all_history_tokens()
         if len(keys):
             pol, wdl = hashed_infer(keys, enc)
             pf.raw_cache_bulk_insert_np(keys, wdl, pol)
@@ -197,7 +197,7 @@ def test_checkin_break_never_runs_past_a_check_in():
         after = tree.root().N
         assert after <= (before // 100 + 1) * 100
         landed += after > before and after % 100 == 0
-        keys, enc = forest.get_all_history_tokens(6)
+        keys, enc = forest.get_all_history_tokens()
         if len(keys):
             pol, wdl = hashed_infer(keys, enc)
             pf.raw_cache_bulk_insert_np(keys, wdl, pol)

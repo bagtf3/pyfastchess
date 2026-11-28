@@ -1,5 +1,8 @@
-"""Deterministic search driver for tests: a stub eval keyed by zobrist (no
-network, no GPU) and a forest loop shaped like self-play's."""
+"""Deterministic search driver for tests: a stub eval keyed by zobrist and
+the encoded tokens (no network, no GPU) and a forest loop shaped like
+self-play's."""
+import zlib
+
 import numpy as np
 import pyfastchess as pf
 
@@ -11,13 +14,15 @@ KPK_FEN = "k7/8/8/8/8/4P3/4K3/8 w - - 0 1"
 
 
 def hashed_infer(keys_np, enc_np):
-    """WDL and policy logits that depend only on each leaf's key, so every
-    run of the same search sees the same evals."""
+    """WDL and policy logits from a hash of each leaf's key and its encoded
+    row, so every run of the same search sees the same evals and a wrong
+    encoding changes them."""
     n = len(keys_np)
     policy = np.zeros((n, POLICY_DIM), dtype=np.float32)
     wdl = np.zeros((n, 3), dtype=np.float32)
+    enc = np.ascontiguousarray(enc_np)
     for i, k in enumerate(np.asarray(keys_np).tolist()):
-        rng = np.random.default_rng(int(k) & 0xFFFFFFFF)
+        rng = np.random.default_rng([int(k) & 0xFFFFFFFF, zlib.crc32(enc[i].tobytes())])
         policy[i] = rng.normal(0.0, 1.0, POLICY_DIM)
         w, l = rng.uniform(0.05, 0.6, 2)
         d = max(0.0, 1.0 - w - l)
@@ -41,7 +46,7 @@ def run_search(fen, params, infer=hashed_infer, batch=8, max_iters=5000, tree=No
             break
         res = tree.collect_many_leaves(batch, 1024)
         got = res.count_new + res.count_cached + res.count_terminal
-        keys_np, enc_np = forest.get_all_history_tokens(HISTORY_K)
+        keys_np, enc_np = forest.get_all_history_tokens()
         if len(keys_np):
             policy, wdl = infer(keys_np, enc_np)
             pf.raw_cache_bulk_insert_np(keys_np, wdl, policy)

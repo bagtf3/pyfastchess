@@ -2,13 +2,15 @@
 //
 //   mcts_bench check <positions> <out> [reps] [sims]
 //     every config x rep: search each position, advance_root along the game
-//     line, write every search's output to <out> for a diff between builds
+//     line, write every search's output to <out>, with a hash of every NN
+//     leaf's key and history tokens, for a diff between builds
 //   mcts_bench perf <positions> [reps] [sims] [tree_reuse] [batch]
 //     timings, heap and working set over the same loop
 //
 // <positions>: "G <fen>" / "M <uci moves>" / "P <plies>" per game line; the
 // position at ply i is the fen plus the first i moves.
-// Builds against either source tree; BENCH_NEW selects the walk-board API.
+// Builds against any source tree; BENCH_NEW selects the walk-board API and
+// BENCH_STAGE2 the leaf tokens written during the descent.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -116,10 +118,23 @@ struct Timers {
 };
 
 static int encode_sink = 0;
+static long long rows_stored = 0, rows_replayed = 0;   // stage 2 leaf rows
+constexpr int HIST_K = 6;
+constexpr size_t HIST_W = HIST_K * 64 + HIST_K + 3;
 
-// one search: resolve / collect / encode / fake NN until the tree trips
-static void run_search(MCTSTree& t, int batch, uint64_t salt, Timers& tm) {
+// one search: resolve / collect / encode / fake NN until the tree trips.
+// Leaves are encoded into one int16 batch, as the forest's history-token
+// gather fills its numpy array; tok_hash, when set, folds in each leaf's key
+// and tokens (FNV-1a).
+static void fnv(uint64_t& h, const void* p, size_t n) {
+    const auto* b = static_cast<const unsigned char*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+}
+
+static void run_search(MCTSTree& t, int batch, uint64_t salt, Timers& tm,
+                       uint64_t* tok_hash = nullptr) {
     std::vector<uint64_t> keys;
+    std::vector<int16_t> enc;
     for (int it = 0; it < 100000; ++it) {
         auto t0 = Clock::now();
         t.resolve_inflight();
@@ -134,19 +149,44 @@ static void run_search(MCTSTree& t, int batch, uint64_t salt, Timers& tm) {
         tm.descents += res.count_new + res.count_cached + res.count_terminal +
                        res.total_blocked;
         keys.clear();
-        for (MCTSNode* n : t.pop_pending_to_inflight()) {
-#ifdef BENCH_NEW
+        const std::vector<MCTSNode*> nodes = t.pop_pending_to_inflight();
+        enc.resize(nodes.size() * HIST_W);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            MCTSNode* n = nodes[i];
+            int16_t* dst = enc.data() + i * HIST_W;
+#if defined(BENCH_STAGE2)
+            if (const uint8_t* row = t.popped_tokens(i); row && n->zobrist) {
+                std::copy(row, row + HIST_W, dst);
+                ++rows_stored;
+            } else {
+                ++rows_replayed;
+                t.with_board(n, [&](const backend::Board& b) {
+                    if (n->zobrist == 0) n->zobrist = t.node_key(b);
+                    const auto tok = backend::board_to_history_tokens(b, HIST_K);
+                    std::copy(tok.begin(), tok.end(), dst);
+                });
+            }
+#elif defined(BENCH_NEW)
             t.with_board(n, [&](const backend::Board& b) {
                 if (n->zobrist == 0) n->zobrist = t.node_key(b);
-                encode_sink += backend::board_to_history_tokens(b, 6)[0];
+                const auto tok = backend::board_to_history_tokens(b, HIST_K);
+                std::copy(tok.begin(), tok.end(), dst);
             });
 #else
             if (n->zobrist == 0) n->zobrist = t.node_key(n->board);
-            encode_sink += backend::board_to_history_tokens(n->board, 6)[0];
+            const auto tok = backend::board_to_history_tokens(n->board, HIST_K);
+            std::copy(tok.begin(), tok.end(), dst);
 #endif
             keys.push_back(n->zobrist);
         }
         auto t3 = Clock::now();
+        if (!enc.empty()) encode_sink += enc[enc.size() / 2];
+        if (tok_hash) {
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                fnv(*tok_hash, &keys[i], sizeof(uint64_t));
+                fnv(*tok_hash, enc.data() + i * HIST_W, HIST_W * sizeof(int16_t));
+            }
+        }
         tm.encode += secs(t2, t3);
         tm.leaves += static_cast<long long>(keys.size());
         if (!keys.empty()) fake_nn(keys, salt);
@@ -245,10 +285,12 @@ static void run_games(const std::vector<Game>& games, const std::vector<size_t>&
                 tree_ply = ply;
             }
             tree->reset_early_stop();
-            run_search(*tree, batch, salt, tm);
+            uint64_t tok_hash = 1469598103934665603ull;
+            run_search(*tree, batch, salt, tm, dump_to ? &tok_hash : nullptr);
             if (dump_to) {
                 *dump_to << "S " << tag << " g" << gi << " p" << ply << " "
-                         << root_board_of(*tree).fen() << "\n";
+                         << root_board_of(*tree).fen() << "\n"
+                         << "T " << tok_hash << "\n";
                 dump(*dump_to, *tree);
             } else {
                 const long long h = heap_live.load();
@@ -326,6 +368,7 @@ static int run(int argc, char** argv) {
         }
         std::printf("check ok: %zu positions x %d reps x 4 configs, %lld searches\n",
                     npos, reps, tm.searches);
+        std::printf("leaf rows: %lld stored, %lld replayed\n", rows_stored, rows_replayed);
         return 0;
     }
 
@@ -345,7 +388,8 @@ static int run(int argc, char** argv) {
         std::printf("rep wall_s descents_per_s collect_us_per_descent encode_us_per_leaf "
                     "resolve_s advance_ms_per adv_total_s collect_allocs_per_descent "
                     "mean_nodes max_nodes freed_bytes_per_node max_live_heap_MB peak_heap_MB max_ws_MB "
-                    "peak_ws_MB\n");
+                    "peak_ws_MB leaves leaves_per_s descents_wall_per_s "
+                    "collect_plus_encode_us_per_descent\n");
         for (int rep = 0; rep < reps; ++rep) {
             clear_caches();
             heap_peak.store(heap_live.load());
@@ -355,7 +399,7 @@ static int run(int argc, char** argv) {
             const double wall = secs(t0, Clock::now()) - tm.nn;
             PROCESS_MEMORY_COUNTERS pmc{};
             GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
-            std::printf("%d %.3f %.0f %.3f %.3f %.3f %.4f %.3f %.2f %.0f %lld %.1f %.1f %.1f %.1f %.1f\n",
+            std::printf("%d %.3f %.0f %.3f %.3f %.3f %.4f %.3f %.2f %.0f %lld %.1f %.1f %.1f %.1f %.1f %lld %.0f %.0f %.3f\n",
                         rep, wall, tm.descents / tm.collect,
                         1e6 * tm.collect / tm.descents, 1e6 * tm.encode / tm.leaves,
                         tm.resolve, 1e3 * tm.advance / tm.advances, tm.advance,
@@ -363,7 +407,9 @@ static int run(int argc, char** argv) {
                         double(tm.nodes) / tm.searches, tm.max_nodes,
                         double(tm.freed) / std::max(1LL, tm.freed_nodes),
                         tm.max_tree_heap / 1048576.0, heap_peak.load() / 1048576.0,
-                        tm.max_ws / 1048576.0, pmc.PeakWorkingSetSize / 1048576.0);
+                        tm.max_ws / 1048576.0, pmc.PeakWorkingSetSize / 1048576.0,
+                        tm.leaves, tm.leaves / wall, tm.descents / wall,
+                        1e6 * (tm.collect + tm.encode) / tm.descents);
             std::fflush(stdout);
         }
         std::fprintf(stderr, "sink %d\n", encode_sink);

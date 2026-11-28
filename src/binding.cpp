@@ -167,23 +167,25 @@ public:
     }
 
     // Drain all pending nodes and encode as compact history tokens.
-    // Returns (keys_np[N] uint64, tokens_np[N, K*64+K+3] int16).
-    py::tuple get_all_history_tokens(int K) {
-        struct Entry { MCTSNode* node; MCTSTree* tree; };
+    // Returns (keys_np[N] uint64, tokens_np[N, HISTORY_WIDTH] int16).
+    // Leaves carry the tokens their descent wrote; any other leaf is encoded
+    // here.
+    py::tuple get_all_history_tokens() {
+        struct Entry { MCTSNode* node; MCTSTree* tree; const uint8_t* row; };
         std::vector<Entry> entries;
         entries.reserve(trees_.size() * 16);
 
         for (auto& obj : trees_) {
             MCTSTree& tree = obj.cast<MCTSTree&>();
             std::vector<MCTSNode*> nodes = tree.pop_pending_to_inflight();
-            for (MCTSNode* n : nodes) {
-                if (!n) continue;
-                entries.push_back({n, &tree});
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (!nodes[i]) continue;
+                entries.push_back({nodes[i], &tree, tree.popped_tokens(i)});
             }
         }
 
         const py::ssize_t N = static_cast<py::ssize_t>(entries.size());
-        const py::ssize_t W = static_cast<py::ssize_t>(K) * 64 + K + 3;
+        const py::ssize_t W = static_cast<py::ssize_t>(backend::HISTORY_WIDTH);
         py::array_t<uint64_t> keys_np({N});
         py::array_t<int16_t>  tokens_np({N, W});
 
@@ -191,10 +193,17 @@ public:
         auto t = tokens_np.mutable_unchecked<2>();
 
         for (py::ssize_t i = 0; i < N; ++i) {
+            const Entry& e = entries[i];
+            if (e.row && e.node->zobrist) {
+                k(i) = e.node->zobrist;
+                for (py::ssize_t j = 0; j < W; ++j)
+                    t(i, j) = e.row[j];
+                continue;
+            }
             std::vector<int16_t> tok;
-            entries[i].tree->with_board(entries[i].node, [&](const backend::Board& bd) {
-                k(i) = leaf_key(*entries[i].tree, entries[i].node, bd);
-                tok = backend::board_to_history_tokens(bd, K);
+            e.tree->with_board(e.node, [&](const backend::Board& bd) {
+                k(i) = leaf_key(*e.tree, e.node, bd);
+                tok = backend::board_to_history_tokens(bd, backend::HISTORY_K);
             });
             for (py::ssize_t j = 0; j < W; ++j)
                 t(i, j) = tok[j];
@@ -859,9 +868,9 @@ PYBIND11_MODULE(_core, m) {
                "Drain pending from all trees. Returns (keys_np[N] uint64, boards_np[N,64] int16).")
           .def("get_all_lc0_features", &MCTSForest::get_all_lc0_features,
                "Drain pending from all trees. Returns (keys_np[N] uint64, features_np[N,112,8,8] uint8).")
-          .def("get_all_history_tokens", &MCTSForest::get_all_history_tokens, py::arg("K") = 6,
+          .def("get_all_history_tokens", &MCTSForest::get_all_history_tokens,
                "Drain pending from all trees. Returns (keys_np[N] uint64, "
-               "tokens_np[N, K*64+K+3] int16).")
+               "tokens_np[N, HISTORY_K*65+3] int16), HISTORY_K = 6.")
           .def("resolve_all_inflight", &MCTSForest::resolve_all_inflight,
                "Call resolve_inflight() on all registered trees.")
           .def("__len__", &MCTSForest::size);
