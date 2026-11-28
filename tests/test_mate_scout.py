@@ -119,13 +119,16 @@ def test_mate_positions_sound():
     assert proofs > 0
 
 
-def test_no_mate_positions():
-    """No proof where SF and xc0 saw none, except one the verifier confirms."""
-    for fen, moves, p in gauntlet_positions(lambda p: not is_mate_ply(p)):
+@pytest.mark.parametrize("wide, sparse", [(2, 3), (0, 7)])
+def test_no_mate_positions(wide, sparse):
+    """False-positive probe: every ply where SF saw no mate, at aggressive
+    settings. Any proof there must pass the verifier."""
+    lim = dict(nodes=200000, wide_plies=wide, sparse_plies=sparse, loss=True)
+    for fen, moves, p in gauntlet_positions(lambda p: not p["mate_distance"]):
         cb, pb = boards(fen, moves)
-        r = pf.mate_scout(pb, nodes=20000, sparse_plies=7, loss=True)
+        r = pf.mate_scout(pb, **lim)
         if r["result"]:
-            assert verify(cb, pb, r), (fen, moves, r)
+            assert verify(cb, pb, r, lim), (fen, moves, r)
     for fen in [chess.STARTING_FEN,
                 "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 9"]:
         assert pf.mate_scout(pf.Board(fen), wide_plies=2, loss=True)["result"] == 0
