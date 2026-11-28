@@ -69,6 +69,12 @@ std::vector<uint8_t> legal_move_mask_py(const backend::Board &b) {
 }
 
 
+// A pending leaf's cache key at its position bd, keyed now if it has none.
+static uint64_t leaf_key(const MCTSTree& t, MCTSNode* n, const backend::Board& bd) {
+    if (n->zobrist == 0) n->zobrist = t.node_key(bd);
+    return n->zobrist;
+}
+
 class MCTSForest {
 public:
     void add_tree(py::object tree) {
@@ -86,7 +92,7 @@ public:
     // Returns (keys_np[N] uint64, boards_np[N,64] int16).
     // N=0 returns empty arrays — caller should check shape[0] before inferring.
     py::tuple get_all_encoded() {
-        struct Entry { uint64_t key; const backend::Board* board; };
+        struct Entry { MCTSNode* node; MCTSTree* tree; };
         std::vector<Entry> entries;
         entries.reserve(trees_.size() * 16);
 
@@ -95,9 +101,7 @@ public:
             std::vector<MCTSNode*> nodes = tree.pop_pending_to_inflight();
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
-                uint64_t z = n->zobrist;
-                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
-                entries.push_back({z, &n->board});
+                entries.push_back({n, &tree});
             }
         }
 
@@ -109,8 +113,11 @@ public:
         auto b = boards_np.mutable_unchecked<2>();
 
         for (py::ssize_t i = 0; i < N; ++i) {
-            k(i) = entries[i].key;
-            auto tokens = backend::board_to_64_tokens(*entries[i].board);
+            std::array<int16_t, 64> tokens;
+            entries[i].tree->with_board(entries[i].node, [&](const backend::Board& bd) {
+                k(i) = leaf_key(*entries[i].tree, entries[i].node, bd);
+                tokens = backend::board_to_64_tokens(bd);
+            });
             for (py::ssize_t j = 0; j < 64; ++j)
                 b(i, j) = tokens[j];
         }
@@ -121,7 +128,7 @@ public:
     // Drain all pending nodes and encode as LC0 features.
     // Returns (keys_np[N] uint64, features_np[N,112,8,8] uint8).
     py::tuple get_all_lc0_features() {
-        struct Entry { uint64_t key; const backend::Board* board; };
+        struct Entry { MCTSNode* node; MCTSTree* tree; };
         std::vector<Entry> entries;
         entries.reserve(trees_.size() * 16);
 
@@ -130,9 +137,7 @@ public:
             std::vector<MCTSNode*> nodes = tree.pop_pending_to_inflight();
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
-                uint64_t z = n->zobrist;
-                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
-                entries.push_back({z, &n->board});
+                entries.push_back({n, &tree});
             }
         }
 
@@ -147,8 +152,11 @@ public:
         auto f = features_np.mutable_unchecked<4>();
 
         for (py::ssize_t i = 0; i < N; ++i) {
-            k(i) = entries[i].key;
-            auto feat = backend::board_to_lc0_features(*entries[i].board);
+            std::vector<uint8_t> feat;
+            entries[i].tree->with_board(entries[i].node, [&](const backend::Board& bd) {
+                k(i) = leaf_key(*entries[i].tree, entries[i].node, bd);
+                feat = backend::board_to_lc0_features(bd);
+            });
             for (py::ssize_t p = 0; p < 112; ++p)
                 for (py::ssize_t r = 0; r < 8; ++r)
                     for (py::ssize_t c = 0; c < 8; ++c)
@@ -161,7 +169,7 @@ public:
     // Drain all pending nodes and encode as compact history tokens.
     // Returns (keys_np[N] uint64, tokens_np[N, K*64+K+3] int16).
     py::tuple get_all_history_tokens(int K) {
-        struct Entry { uint64_t key; const backend::Board* board; };
+        struct Entry { MCTSNode* node; MCTSTree* tree; };
         std::vector<Entry> entries;
         entries.reserve(trees_.size() * 16);
 
@@ -170,9 +178,7 @@ public:
             std::vector<MCTSNode*> nodes = tree.pop_pending_to_inflight();
             for (MCTSNode* n : nodes) {
                 if (!n) continue;
-                uint64_t z = n->zobrist;
-                if (z == 0) { z = tree.node_key(n->board); n->zobrist = z; }
-                entries.push_back({z, &n->board});
+                entries.push_back({n, &tree});
             }
         }
 
@@ -185,8 +191,11 @@ public:
         auto t = tokens_np.mutable_unchecked<2>();
 
         for (py::ssize_t i = 0; i < N; ++i) {
-            k(i) = entries[i].key;
-            auto tok = backend::board_to_history_tokens(*entries[i].board, K);
+            std::vector<int16_t> tok;
+            entries[i].tree->with_board(entries[i].node, [&](const backend::Board& bd) {
+                k(i) = leaf_key(*entries[i].tree, entries[i].node, bd);
+                tok = backend::board_to_history_tokens(bd, K);
+            });
             for (py::ssize_t j = 0; j < W; ++j)
                 t(i, j) = tok[j];
         }
@@ -498,7 +507,7 @@ PYBIND11_MODULE(_core, m) {
                    return py::make_tuple(n.value.loss, n.value.draw, n.value.win);
                return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
           }, "Raw NN leaf WDL (win,draw,loss), STM-POV (win/loss swapped for black).")
-          .def_property_readonly("board",[](const MCTSNode& n){ return n.board; },
+          .def_property_readonly("board",[](const MCTSNode& n){ return board_at(&n); },
                                    py::return_value_policy::copy,
                "Position at this node. Its move history is TRIMMED to what "
                "repetition detection and the encoders need, so history_uci() "
@@ -513,7 +522,7 @@ PYBIND11_MODULE(_core, m) {
           })
 
           .def("get_prior", [](const MCTSNode& n, const std::string& uci){
-               const uint16_t want = n.board.packed_from_uci(uci);
+               const uint16_t want = board_at(&n).packed_from_uci(uci);
                for (const auto &ce : n.ordered_children) {
                     if (ce.packed_move == want) return static_cast<float>(ce.prior);
                }
@@ -523,7 +532,7 @@ PYBIND11_MODULE(_core, m) {
           .def("search_context_features", [](MCTSNode& n) {
                if (!n.children_have_priors)
                     throw std::runtime_error("search_context_features: node has no priors");
-               return float_array(n.search_context_features());
+               return float_array(n.search_context_features(board_at(&n)));
           }, "Scaled controller input (float32), named NN_FEATURE_NAMES +\n"
              "BOARD_FEATURE_NAMES, read from this node's WDL and children.")
 
@@ -558,7 +567,7 @@ PYBIND11_MODULE(_core, m) {
                int    N   = r ? r->visit_count() : 0;
                float  Q   = r ? r->Q : 0.0f;
                size_t kids= r ? r->ordered_children.size() : 0;
-               std::string stm = r ? r->board.side_to_move() : "?";
+               std::string stm = r ? t.root_board().side_to_move() : "?";
 
                std::ostringstream oss;
                oss << "<MCTSTree epoch=" << t.epoch()
@@ -611,7 +620,10 @@ PYBIND11_MODULE(_core, m) {
                for (MCTSNode* n : nodes) {
                     if (!n) continue;
                     uint64_t z   = n->zobrist;
-                    auto planes  = ::stacked_planes_bitboards(n->board, nplanes);
+                    py::array_t<uint8_t> planes;
+                    t.with_board(n, [&](const backend::Board& bd) {
+                         planes = ::stacked_planes_bitboards(bd, nplanes);
+                    });
                     out.append(py::make_tuple(z, planes));
                }
                return out;
@@ -623,14 +635,13 @@ PYBIND11_MODULE(_core, m) {
                for (MCTSNode* n : nodes) {
                     if (!n) continue;
 
-                    uint64_t z = n->zobrist;
-                    if (z == 0) {
-                        z = t.node_key(n->board);
-                        n->zobrist = z;
-                    }
-
+                    uint64_t z = 0;
+                    py::array_t<int16_t> tokens;
                     // tokens: int16[64] STM-POV (already flips inside board_to_64_tokens)
-                    py::array_t<int16_t> tokens = board_to_64_tokens_py(n->board);
+                    t.with_board(n, [&](const backend::Board& bd) {
+                         z = leaf_key(t, n, bd);
+                         tokens = board_to_64_tokens_py(bd);
+                    });
 
                     // append (zobrist, tokens64)
                     out.append(py::make_tuple(z, tokens));
@@ -663,8 +674,9 @@ PYBIND11_MODULE(_core, m) {
                     wdl.loss = wdl_tuple[2].cast<float>();
                     std::vector<PriorEntry> entries;
                     entries.reserve(move_priors.size());
+                    const backend::Board nb = board_at(node);
                     for (const auto& p : move_priors) {
-                        const uint16_t packed = node->board.packed_from_uci(p.first);
+                        const uint16_t packed = nb.packed_from_uci(p.first);
                         uint16_t midx = NO_MOVE_IDX;
                         for (const auto& ce : node->ordered_children)
                             if (ce.packed_move == packed) { midx = ce.move_idx; break; }
@@ -716,7 +728,7 @@ PYBIND11_MODULE(_core, m) {
 
           .def_property_readonly("root_stm", [](const MCTSTree& t){
                const MCTSNode* r = t.root();
-               return r ? r->board.side_to_move() : std::string("?");
+               return r ? t.root_board().side_to_move() : std::string("?");
           })
           .def("best", [](const MCTSTree& t){
                auto [mv, n] = t.best();
@@ -1034,7 +1046,7 @@ PYBIND11_MODULE(_core, m) {
                for (const auto& [uci, p] : raw_priors)
                     priors.emplace_back(b.packed_from_uci(uci), p);
                const WDL wdl{wdl_white_pov[0], wdl_white_pov[1], wdl_white_pov[2]};
-               return float_array(make_expanded_node(b, wdl, priors)->search_context_features());
+               return float_array(make_expanded_node(b, wdl, priors)->search_context_features(b));
           }, py::arg("board"), py::arg("wdl_white_pov"), py::arg("raw_priors"),
              "search_context_features of a root expanded with these {uci: raw prior}.");
 

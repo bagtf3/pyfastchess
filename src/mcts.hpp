@@ -241,6 +241,7 @@ struct MCTSNode {
     // Kept packed: it feeds makeMove directly and only becomes a string at the
     // Python boundary, via uci_str().
     uint16_t packed_from_parent = 0;
+    uint8_t hmc = 0;   // halfmove clock of this node's position
     std::string uci_str() const {
         return packed_from_parent ? backend::Board::uci_from_packed(packed_from_parent)
                                   : std::string();
@@ -377,7 +378,9 @@ struct MCTSNode {
     std::vector<ChildEntry> ordered_children;
 
     // --- State ---
-    backend::Board board;   // exact position at this node
+    // Position of a root node; null below the root, where board_at rebuilds it
+    // and the search walks its tree's single board instead.
+    std::unique_ptr<backend::Board> root_board;
     uint64_t zobrist = 0;   // computed lazily when the node is first selected
 
     bool is_expanded = false;
@@ -396,23 +399,27 @@ struct MCTSNode {
     MCTSNode(MCTSNode&&) noexcept = default;
     MCTSNode& operator=(MCTSNode&&) noexcept = default;
 
-    // Constructors
+    // Constructors. b is this node's position; a child also takes its
+    // parent's position hash. A node without a parent keeps a copy of b.
     MCTSNode(const backend::Board& b,
          MCTSNode* parent_ = nullptr,
          uint16_t packed_from_parent_ = 0,
-         int visit_share_span_ = 400);
-    
+         int visit_share_span_ = 400,
+         uint64_t parent_hash = 0);
+
     // Pick best child by PUCT; lazily instantiate if missing; return child ptr.
-    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, CollectCounts* cc);
+    // walk holds this node's position; a returned child's move is pushed on it.
+    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, CollectCounts* cc,
+                                    backend::Board& walk);
 
-    // Fill ordered_children[].sharp from the board. Runs once per node, the
-    // first time it enters the sharp window.
-    void tag_sharp_children();
+    // Fill ordered_children[].sharp from b, this node's position. Runs once
+    // per node, the first time it enters the sharp window.
+    void tag_sharp_children(const chess::Board& b);
 
-    // Controller input with this node as the search root, built on first
-    // call and cached. Needs the node expanded with priors; tags the
-    // children's sharp flags if not yet done.
-    const SearchContextFeatures& search_context_features();
+    // Controller input with this node, at position board, as the search root,
+    // built on first call and cached. Needs the node expanded with priors;
+    // tags the children's sharp flags if not yet done.
+    const SearchContextFeatures& search_context_features(const backend::Board& board);
     // cleared when the node becomes the root
     std::unique_ptr<SearchContextFeatures> search_context_cache;
 
@@ -425,6 +432,16 @@ struct MCTSNode {
     void add_visit(int delta = 1) noexcept {
         N.fetch_add(delta, std::memory_order_relaxed);
     }
+};
+
+// n's position, rebuilt by replaying its path from its root's board.
+backend::Board board_at(const MCTSNode* n);
+
+// Pops the moves counted in n off b when it goes out of scope.
+struct WalkUndo {
+    backend::Board& b;
+    size_t n = 0;
+    ~WalkUndo() { for (; n; --n) b.unmake(); }
 };
 
 class MCTSTree {
@@ -481,7 +498,12 @@ public:
     // Accessors
     MCTSNode* root() { return root_.get(); }
     const MCTSNode* root() const { return root_.get(); }
-    
+    const backend::Board& root_board() const { return *root_->root_board; }
+
+    // Calls fn with n's position: n's path from the root is pushed on the
+    // walk board and popped after. n must be in this tree.
+    template <class F> void with_board(const MCTSNode* n, F&& fn);
+
     // Add Dirichlet noise to root priors (thread-safe); uses given eps/alpha directly
     void add_root_dirichlet_noise(float eps = 0.25f, float alpha = 0.1f);
     bool advance_root(const std::string& move_uci);
@@ -575,6 +597,11 @@ private:
     std::unique_ptr<MCTSNode> root_;
     SearchParams params_;
     std::vector<MCTSNode*> last_path_;
+    // The root's position plus the moves of the descent in progress; back at
+    // the root between descents.
+    backend::Board walk_;
+    std::vector<uint16_t> walk_moves_;   // with_board's path, leaf first
+    void check_walk() const;
     std::atomic<uint64_t> orphan_nodes_{0};
 
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
@@ -582,9 +609,10 @@ private:
     ScoutStats scout_stats_;
     // The scout params as ScoutLimits, the default for scout_leaf.
     ScoutLimits scout_limits() const;
-    // Runs the scout on a fresh leaf when the gate allows it; a proof sets
-    // the node's bounds and its priors-cache entry under key.
-    void scout_leaf(MCTSNode* node, uint64_t key, const ScoutLimits& lim);
+    // Runs the scout on a fresh leaf (board is its position) when the gate
+    // allows it; a proof sets the node's bounds and its priors-cache entry.
+    void scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& board,
+                    const ScoutLimits& lim);
 
     int qmm_gate_visits() const { return std::max(1, params_.qmm_gate); }
     void on_qmm_new_best(MCTSNode* n);
@@ -665,10 +693,11 @@ private:
     void back_up_along_path(MCTSNode* leaf, WDL wdl);           // locks internally
     void back_up_along_path_nolock(MCTSNode* leaf, WDL wdl);    // assumes caller holds tree_mutex_
 
-    void expand_with_uniform_priors_nolock(MCTSNode* node);
-    void expand_with_uniform_priors(MCTSNode* node);
+    // b is node's position
+    void expand_with_uniform_priors_nolock(MCTSNode* node, const backend::Board& b);
     // Expand from an already-generated movelist (skips a redundant movegen).
-    void expand_with_uniform_priors(MCTSNode* node, const chess::Movelist& ml);
+    void expand_with_uniform_priors(MCTSNode* node, const backend::Board& b,
+                                    const chess::Movelist& ml);
     void expand_with_priors(MCTSNode* node, const std::vector<PriorEntry>& priors);
     
     void filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch);
@@ -707,6 +736,19 @@ private:
     mutable std::mutex tree_mutex_;
 
 };
+
+template <class F> void MCTSTree::with_board(const MCTSNode* n, F&& fn) {
+    walk_moves_.clear();
+    const MCTSNode* cur = n;
+    for (; cur && cur->parent; cur = cur->parent) walk_moves_.push_back(cur->packed_from_parent);
+    if (cur != root_.get()) throw std::runtime_error("with_board: node is not in this tree");
+    WalkUndo undo{walk_};
+    for (size_t i = walk_moves_.size(); i-- > 0;) {
+        walk_.push_packed(walk_moves_[i]);
+        ++undo.n;
+    }
+    fn(static_cast<const backend::Board&>(walk_));
+}
 
 // A node expanded the way a search root holds it: one child per
 // (packed move, raw prior) pair and the NN WDL. For tests and benchmarks.
