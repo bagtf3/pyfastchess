@@ -169,7 +169,7 @@ def test_threefold_blocks_mate():
 
 def test_search_integration():
     """Scout + sticky bounds over real positions: proven leaves never reach
-    the network, proofs land in the mate cache, root proofs verify."""
+    the network, root proofs land in the priors cache and verify."""
     params = dict(c_puct=2.0, sims_max=200, sims_min=50, dirichlet_eps=0.0,
                   sticky_bounds=True, scout_enable=True, scout_gate=0.0,
                   scout_nodes=5000, scout_sparse_plies=5)
@@ -177,7 +177,7 @@ def test_search_integration():
 
     def infer(keys, enc):
         for k in keys.tolist():
-            e = pf.mate_cache_lookup(int(k))
+            e = pf.priors_cache_bounds(int(k))
             if e is not None and e["lo"] == e["hi"]:
                 sent_proven.append(k)
         return hashed_infer(keys, enc)
@@ -190,7 +190,6 @@ def test_search_integration():
             continue
         tree = pf.MCTSTree(pb, **params)
         pf.priors_cache_clear()
-        pf.mate_cache_clear()
         pf.raw_cache_clear()
         sent_proven.clear()
         root_key = tree.root().zobrist
@@ -198,8 +197,6 @@ def test_search_integration():
         assert all(k == root_key for k in sent_proven), (fen, moves)
         s = tree.get_scout_stats()
         proofs += s["wins"] + s["losses"]
-        if s["wins"] + s["losses"]:
-            assert pf.mate_cache_stats()["size"] > 0
         root = tree.root()
         if root.lo == root.hi != 0:
             root_proofs += 1
@@ -207,6 +204,8 @@ def test_search_integration():
             r = {"result": 1 if win else -1, "plies": root.end_plies,
                  "move": root.proof_move}
             assert verify(cb, pb, r), (fen, moves, r)
+            e = pf.priors_cache_bounds(int(root_key))
+            assert e and e["lo"] == e["hi"] == root.lo, (fen, moves, e)
     assert proofs > 0 and root_proofs > 0
 
 

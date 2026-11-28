@@ -28,9 +28,7 @@ raw_cache_stats = _core.raw_cache_stats
 # priors cache controls
 priors_cache_stats = _core.priors_cache_stats
 priors_cache_clear = _core.priors_cache_clear
-mate_cache_stats = _core.mate_cache_stats
-mate_cache_clear = _core.mate_cache_clear
-mate_cache_lookup = _core.mate_cache_lookup
+priors_cache_bounds = _core.priors_cache_bounds
 mate_scout = _core.mate_scout
 
 # misc helpers
@@ -95,9 +93,7 @@ __all__ = [
     "raw_cache_stats",
     "priors_cache_stats",
     "priors_cache_clear",
-    "mate_cache_stats",
-    "mate_cache_clear",
-    "mate_cache_lookup",
+    "priors_cache_bounds",
     "mate_scout",
     "terminal_value_white_pov",
     "build_sometimes_legal_mask",

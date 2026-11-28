@@ -956,31 +956,20 @@ PYBIND11_MODULE(_core, m) {
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
 
-          m.def("mate_cache_stats", []() {
-               CacheStats s = mate_cache_stats();
+          m.def("priors_cache_bounds", [](uint64_t key) -> py::object {
+               const CacheEntry* e = priors_cache().lookup_ptr(key);
+               if (!e) return py::none();
                py::dict d;
-               d["size"] = s.size;
-               d["capacity"] = s.capacity;
-               d["evictions"] = s.evictions;
-               d["queries"] = s.queries;
-               d["hits"] = s.hits;
+               d["proof_sig"] = uint64_t(e->proof_sig);
+               d["lo"] = int(e->lo);
+               d["hi"] = int(e->hi);
+               d["end_plies"] = int(e->end_plies);
+               d["proof_move"] = e->proof_move
+                    ? backend::Board::uci_from_packed(e->proof_move) : std::string();
+               d["scouted"] = e->scouted;
+               d["has_priors"] = !e->priors.empty();
                return d;
-          });
-
-          m.def("mate_cache_clear", []() { mate_cache_clear(); });
-
-          m.def("mate_cache_lookup", [](uint64_t key) -> py::object {
-               MateEntry me;
-               if (!mate_cache().lookup(key, me)) return py::none();
-               py::dict d;
-               d["proof_sig"] = me.proof_sig;
-               d["lo"] = int(me.lo);
-               d["hi"] = int(me.hi);
-               d["end_plies"] = int(me.end_plies);
-               d["proof_move"] = me.proof_move
-                    ? backend::Board::uci_from_packed(me.proof_move) : std::string();
-               return d;
-          }, py::arg("key"), "The mate cache entry for key, or None.");
+          }, py::arg("key"), "Bounds on the priors cache entry for key, or None.");
 
           m.def("mate_scout", [](const backend::Board& b, int nodes, int wide_plies,
                                  int sparse_plies, int time_us) {

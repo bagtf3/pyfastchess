@@ -88,16 +88,11 @@ size_t RawPolicyCache::capacity() const {
     return capacity_;
 }
 
-// ---------- Singletons (priors, mate, raw) ----------
+// ---------- Singletons (priors, raw) ----------
 // create static Cache objects with requested capacities
 Cache& priors_cache() {
     static Cache c(1200000);
     return c;
-}
-
-MateCache& mate_cache() {
-    static MateCache m(256000);
-    return m;
 }
 
 RawPolicyCache& raw_policy_cache() {
@@ -117,27 +112,12 @@ CacheStats priors_cache_stats() {
     return s;
 }
 
-CacheStats mate_cache_stats() {
-    MateCache& m = mate_cache();
-    CacheStats s;
-    s.size = m.size();
-    s.capacity = m.capacity();
-    s.evictions = m.evictions();
-    s.queries = m.queries();
-    s.hits = m.hits();
-    return s;
-}
-
 RawStats raw_policy_cache_stats() {
     return raw_policy_cache().stats();
 }
 
 void priors_cache_clear() {
     priors_cache().clear();
-}
-
-void mate_cache_clear() {
-    mate_cache().clear();
 }
 
 void raw_policy_cache_clear() {
