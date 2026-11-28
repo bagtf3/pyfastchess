@@ -436,10 +436,11 @@ void MCTSTree::apply_params(const SearchParams& p) {
         throw std::invalid_argument("search params: sharp_M must be > 0");
     if (p.qmm_gate < 0)
         throw std::invalid_argument("search params: qmm_gate must be >= 0");
-    if (p.scout_nodes < 1 || p.scout_wide_plies < 0 || p.scout_sparse_plies < 0)
+    if (p.scout_nodes < 1 || p.scout_wide_plies < 0 || p.scout_sparse_plies < 0 ||
+        p.scout_time_us < 0)
         throw std::invalid_argument(
-            "search params: scout_nodes must be >= 1, scout_wide_plies and "
-            "scout_sparse_plies >= 0");
+            "search params: scout_nodes must be >= 1, scout_wide_plies, "
+            "scout_sparse_plies and scout_time_us >= 0");
     if (p.ctrl_enable) {
         if (!controller_model())
             throw std::invalid_argument(
@@ -639,10 +640,9 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
     // if here we need to expand. reuse the movelist from the terminal check.
     expand_with_uniform_priors(node, tom.moves);
-    load_bounds(node, key);
     scout_leaf(node, key, scout_limits());
 
-    // with sticky_bounds a cached or scouted proof below the root is exact:
+    // with sticky_bounds a scouted proof below the root is exact:
     // it backs up like a terminal and skips the network
     if (sticky && node != start && node->is_proven()) {
         cc.tag = CollectTag::TERMINAL;
@@ -2250,6 +2250,7 @@ ScoutLimits MCTSTree::scout_limits() const {
     lim.nodes = params_.scout_nodes;
     lim.wide_plies = params_.scout_wide_plies;
     lim.sparse_plies = params_.scout_sparse_plies;
+    lim.time_us = params_.scout_time_us;
     return lim;
 }
 

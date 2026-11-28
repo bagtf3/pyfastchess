@@ -208,3 +208,42 @@ def test_search_integration():
                  "move": root.proof_move}
             assert verify(cb, pb, r), (fen, moves, r)
     assert proofs > 0 and root_proofs > 0
+
+
+def test_time_limit():
+    """A deep scout stops at its time limit, emits no proof it had not
+    finished, and the same scout without a limit runs past it."""
+    fen = "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 9"
+    lim = dict(nodes=10**8, wide_plies=3, sparse_plies=6)
+    r = pf.mate_scout(pf.Board(fen), time_us=200, **lim)
+    assert r["timed_out"] and r["result"] == 0 and r["nodes"] < 10**8
+    full = pf.mate_scout(pf.Board(fen), nodes=4 * r["nodes"], wide_plies=3,
+                         sparse_plies=6)
+    assert not full["timed_out"] and full["nodes"] > r["nodes"]
+    # a mate in one completes before the clock is ever read
+    cb, pb = chess.Board(KC6.format(0)), pf.Board(KC6.format(0))
+    pb.push_uci("c6b6")
+    pb.push_uci("a8b8")
+    cb.push_uci("c6b6")
+    cb.push_uci("a8b8")
+    r = pf.mate_scout(pb, time_us=1, **lim)
+    assert r["result"] == 1 and r["plies"] == 1 and verify(cb, pb, r)
+
+
+@pytest.mark.parametrize("sticky", [True, False])
+def test_scouted_leaf_is_exact(sticky):
+    """KC6 with a 2-ply scout: the root mate in 2 is out of reach, but the
+    child after Kb6 (black mated in 2 plies) is proven when it is expanded.
+    The bounds move up either way; only with sticky_bounds does the child
+    back up exactly."""
+    params = dict(c_puct=2.0, sims_max=400, sims_min=200, dirichlet_eps=0.0,
+                  sticky_bounds=sticky, scout_enable=True, scout_gate=0.0,
+                  scout_wide_plies=0, scout_sparse_plies=2)
+    tree = run_search(KC6.format(0), params)
+    kids = {cd.uci: cd for cd in tree.root_child_details()}
+    kb6 = kids["c6b6"]
+    assert kb6.N > 0 and kb6.lo == kb6.hi == 1 and kb6.end_plies == 2
+    root = tree.root()
+    assert root.lo == root.hi == 1 and root.end_plies == 3
+    assert root.proof_move == "c6b6"
+    assert (abs(abs(kb6.Q) - 1.0) < 1e-6) == sticky

@@ -7,6 +7,8 @@ struct Scout {
     const ScoutLimits& lim;
     uint64_t nodes = 0;
     uint64_t budget = 0;
+    bool timed = false;
+    std::chrono::steady_clock::time_point deadline;
     bool out = false;        // budget spent: every answer since is "no proof"
     uint16_t mate_move = 0;  // the attacker's first move in a proof
     uint16_t refuter = 0;    // the defender's first move that escaped
@@ -14,7 +16,9 @@ struct Scout {
     Scout(const backend::Board& board, const ScoutLimits& l) : b(board), lim(l) {}
 
     bool push(const chess::Move m) {
-        if (nodes >= budget) {
+        if (nodes >= budget ||
+            (timed && nodes && (nodes & (kClockEvery - 1)) == 0 &&
+             std::chrono::steady_clock::now() >= deadline)) {
             out = true;
             return false;
         }
@@ -77,12 +81,15 @@ struct Scout {
 }  // namespace
 
 ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim) {
+    const auto t0 = std::chrono::steady_clock::now();
     ScoutResult r;
     const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
     if (tom.terminal_value || lim.nodes < 1) return r;
 
     Scout s(b, lim);
     s.budget = static_cast<uint64_t>(lim.nodes);
+    s.timed = lim.time_us > 0;
+    s.deadline = t0 + std::chrono::microseconds(lim.time_us);
     // a loss plays the escape found at d - 2, the longest; at d = 2, any move
     const int plies = lim.wide_plies + lim.sparse_plies;
     uint16_t longest = tom.moves[0].move();
@@ -96,5 +103,6 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim) {
         if (d % 2 == 0) longest = s.refuter;
     }
     r.nodes = s.nodes;
+    r.timed_out = s.out && s.nodes < s.budget;
     return r;
 }
