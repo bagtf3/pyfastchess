@@ -23,6 +23,11 @@
 //                     resolution, and periodically refreshed with visit-derived
 //                     priors by maybe_update_priors_cache.
 //
+// mate_cache()        MateCache, LRU, 256k capacity.
+//                     Bounds and proof moves keyed like the priors cache; a
+//                     priors entry's has_bounds flag says when to look here.
+//                     Not cleared with the priors cache: proofs are exact.
+//
 // raw_policy_cache()  RawPolicyCache, 48k capacity, deque eviction.
 //                     Mailbox for NN inference results: Python writes raw outputs
 //                     (1858-float policy + WDL probs STM-POV) here after each batch;
@@ -89,11 +94,14 @@ private:
 
 // ---------------- Singletons accessors ----------------
 Cache& priors_cache();          // LRU cache, 1.2M capacity
+MateCache& mate_cache();        // LRU bounds cache, 256k capacity
 RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox, 48k capacity
 
 // Convenience wrappers for stats/clear (useful to expose to python)
 CacheStats priors_cache_stats();
+CacheStats mate_cache_stats();
 RawStats raw_policy_cache_stats();
 
 void priors_cache_clear();
+void mate_cache_clear();
 void raw_policy_cache_clear();

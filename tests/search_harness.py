@@ -31,6 +31,7 @@ def run_search(fen, params, infer=hashed_infer, batch=8, max_iters=5000, tree=No
     Returns the tree (left out of any forest)."""
     if tree is None:
         pf.priors_cache_clear()
+        pf.mate_cache_clear()
         pf.raw_cache_clear()
         tree = pf.MCTSTree(pf.Board(fen), **params)
     forest = pf.MCTSForest()

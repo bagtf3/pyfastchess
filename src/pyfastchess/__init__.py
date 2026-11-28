@@ -28,6 +28,8 @@ raw_cache_stats = _core.raw_cache_stats
 # priors cache controls
 priors_cache_stats = _core.priors_cache_stats
 priors_cache_clear = _core.priors_cache_clear
+mate_cache_stats = _core.mate_cache_stats
+mate_cache_clear = _core.mate_cache_clear
 
 # misc helpers
 terminal_value_white_pov = _core.terminal_value_white_pov
@@ -91,6 +93,8 @@ __all__ = [
     "raw_cache_stats",
     "priors_cache_stats",
     "priors_cache_clear",
+    "mate_cache_stats",
+    "mate_cache_clear",
     "terminal_value_white_pov",
     "build_sometimes_legal_mask",
     "lc0_features_float",

@@ -47,15 +47,48 @@ struct CacheEntry {
     WDL wdl;                  // NN leaf WDL (white-POV); never replaced with accumulated Q
     float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
     int visits = 0;           // node visit count when this entry was last written
-    // proven bounds (white-POV) and the proving move (packed) for the history
-    // proof_sig names; see MCTSNode
+    bool has_bounds = false;  // hint: the mate cache may hold bounds for this key
+};
+static_assert(sizeof(CacheEntry) == 48, "CacheEntry layout");
+
+// Mate cache entry: bounds (white-POV) and the proving move (packed), valid
+// for the history proof_sig names; see MCTSNode.
+struct MateEntry {
+    uint64_t proof_sig = 0;
     int8_t lo = -1;
     int8_t hi = 1;
     int16_t end_plies = 0;
     uint16_t proof_move = 0;
-    uint64_t proof_sig = 0;
 };
-static_assert(sizeof(CacheEntry) == 64, "CacheEntry layout");
+
+// LRU cache of bounds, keyed like the priors cache. Proofs are exact, so
+// entries outlive model reloads and priors-cache evictions.
+class MateCache {
+public:
+    explicit MateCache(size_t max_size);
+
+    // fills `out` and touches LRU; false on a miss
+    bool lookup(uint64_t key, MateEntry& out);
+    bool contains(uint64_t key) const;
+    void insert(uint64_t key, const MateEntry& entry);
+    void clear();
+
+    size_t size() const;
+    size_t capacity() const;
+    size_t evictions() const;
+    size_t queries() const;
+    size_t hits() const;
+
+private:
+    using ListIt = std::list<uint64_t>::iterator;
+    size_t max_size_;
+    size_t evictions_{0};
+    size_t queries_{0};
+    size_t hits_{0};
+    std::unordered_map<uint64_t, std::pair<MateEntry, ListIt>> map_;
+    std::list<uint64_t> order_;  // MRU at back
+    mutable std::mutex mutex_;
+};
 
 // LRU priors cache: stores processed priors + NN value keyed by zobrist.
 // Long-lived across the entire session; 1.2M capacity.
@@ -73,9 +106,8 @@ public:
     // returns pointer to entry & touches LRU; nullptr if miss
     const CacheEntry* lookup_ptr(uint64_t key);
 
-    // stores bounds on an existing entry and touches it; a miss stores nothing
-    void set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
-                    int16_t end_plies, uint16_t proof_move);
+    // sets has_bounds on an existing entry; a miss does nothing
+    void set_has_bounds(uint64_t key, bool has_bounds);
 
     // clear cache and reset counters
     void clear();
