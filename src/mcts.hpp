@@ -98,8 +98,9 @@ struct CollectResults {
 //   ctrl_record keeps every check-in for get_ctrl_record; checkin_break makes
 //   collect_many_leaves return at each check-in.
 // sticky_bounds: a proven node (lo == hi) is an exact leaf below the root,
-//   selection skips proven-lost children, a proven root plays and searches
-//   its proven_child. The bounds are tracked either way.
+//   selection skips proven-lost children, and a proven root plays and sends
+//   every visit to its proof_move; the stop rules still end the search.
+//   Bounds and proof moves are tracked, and cached, either way.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
@@ -294,6 +295,8 @@ struct MCTSNode {
     int8_t lo = -1;
     int8_t hi = 1;
     int16_t end_plies = 0;
+    // packed move of a proven win or loss: the shortest win, the longest loss
+    uint16_t proof_move = 0;
     bool is_proven() const noexcept { return lo == hi; }
     // Mixed hashes of the positions since the last irreversible move. With
     // the exact halfmove clock it fixes every repetition and fifty-move
@@ -307,7 +310,7 @@ struct MCTSNode {
     // Tightens the bounds from the children, never loosening; true when they
     // changed.
     bool update_bounds() noexcept;
-    // Proven root's move: the shortest win or the longest loss; -1 otherwise.
+    // Index of proof_move in ordered_children; -1 when there is none.
     int proven_child() const noexcept;
 
     mutable std::atomic<int> performance_penalty{0};

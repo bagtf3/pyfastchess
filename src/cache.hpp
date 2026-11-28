@@ -47,12 +47,15 @@ struct CacheEntry {
     WDL wdl;                  // NN leaf WDL (white-POV); never replaced with accumulated Q
     float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
     int visits = 0;           // node visit count when this entry was last written
-    // proven bounds (white-POV) for the history proof_sig names; see MCTSNode
-    uint64_t proof_sig = 0;
+    // proven bounds (white-POV) and the proving move (packed) for the history
+    // proof_sig names; see MCTSNode
     int8_t lo = -1;
     int8_t hi = 1;
     int16_t end_plies = 0;
+    uint16_t proof_move = 0;
+    uint64_t proof_sig = 0;
 };
+static_assert(sizeof(CacheEntry) == 64, "CacheEntry layout");
 
 // LRU priors cache: stores processed priors + NN value keyed by zobrist.
 // Long-lived across the entire session; 1.2M capacity.
@@ -70,8 +73,9 @@ public:
     // returns pointer to entry & touches LRU; nullptr if miss
     const CacheEntry* lookup_ptr(uint64_t key);
 
-    // stores bounds on an existing entry; a miss stores nothing
-    void set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi, int16_t end_plies);
+    // stores bounds on an existing entry and touches it; a miss stores nothing
+    void set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
+                    int16_t end_plies, uint16_t proof_move);
 
     // clear cache and reset counters
     void clear();

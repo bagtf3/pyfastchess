@@ -298,7 +298,8 @@ bool MCTSNode::update_bounds() noexcept {
     // side to move's POV; a child not yet created is unbounded
     const int s = stm_pov > 0.0f ? 1 : -1;
     int best_lo = -1, best_hi = -1;
-    int win_plies = std::numeric_limits<int>::max(), max_plies = 0;
+    int win_plies = std::numeric_limits<int>::max(), max_plies = -1;
+    uint16_t win_move = 0, loss_move = 0;
     for (const auto& ce : ordered_children) {
         const MCTSNode* ch = ce.child.get();
         const int clo = ch ? (s > 0 ? ch->lo : -ch->hi) : -1;
@@ -306,8 +307,14 @@ bool MCTSNode::update_bounds() noexcept {
         best_lo = std::max(best_lo, clo);
         best_hi = std::max(best_hi, chi);
         if (!ch) continue;
-        if (clo > 0) win_plies = std::min(win_plies, static_cast<int>(ch->end_plies));
-        max_plies = std::max(max_plies, static_cast<int>(ch->end_plies));
+        if (clo > 0 && ch->end_plies < win_plies) {
+            win_plies = ch->end_plies;
+            win_move = ce.packed_move;
+        }
+        if (ch->end_plies > max_plies) {
+            max_plies = ch->end_plies;
+            loss_move = ce.packed_move;
+        }
     }
 
     // intersect with the held bounds, which may come from the cache
@@ -316,37 +323,36 @@ bool MCTSNode::update_bounds() noexcept {
     if (nlo > nhi) return false;
 
     // a win takes the shortest proven win; a loss, every child lost, the
-    // longest; a held proof of the same result keeps the shorter of the two
+    // longest; a held proof of the same result stands unless the children
+    // prove a shorter one
     int plies = 0;
+    uint16_t mv = 0;
     if (nlo == nhi && nlo != 0) {
         const bool won = s * nlo > 0;
         plies = std::numeric_limits<int>::max();
-        if (won ? best_lo > 0 : best_hi < 0)
+        if (won ? best_lo > 0 : best_hi < 0) {
             plies = 1 + (won ? win_plies : max_plies);
-        if (is_proven() && lo == nlo) plies = std::min(plies, static_cast<int>(end_plies));
+            mv = won ? win_move : loss_move;
+        }
+        if (is_proven() && lo == nlo && proof_move && end_plies <= plies) {
+            plies = end_plies;
+            mv = proof_move;
+        }
+        if (!mv) return false;
     }
-    if (nlo == lo && nhi == hi && plies == end_plies) return false;
+    if (nlo == lo && nhi == hi && plies == end_plies && mv == proof_move) return false;
     lo = nlo;
     hi = nhi;
     end_plies = static_cast<int16_t>(plies);
+    proof_move = mv;
     return true;
 }
 
 int MCTSNode::proven_child() const noexcept {
-    if (!is_proven() || lo == 0) return -1;
-    const int s = stm_pov > 0.0f ? 1 : -1;
-    const bool won = s * lo > 0;
-    int best = -1;
-    int best_plies = 0;
-    for (size_t i = 0; i < ordered_children.size(); ++i) {
-        const MCTSNode* ch = ordered_children[i].child.get();
-        if (!ch || !ch->is_proven() || s * ch->lo != (won ? 1 : -1)) continue;
-        if (best < 0 || (won ? ch->end_plies < best_plies : ch->end_plies > best_plies)) {
-            best = static_cast<int>(i);
-            best_plies = ch->end_plies;
-        }
-    }
-    return best;
+    if (!is_proven() || lo == 0 || !proof_move) return -1;
+    for (size_t i = 0; i < ordered_children.size(); ++i)
+        if (ordered_children[i].packed_move == proof_move) return static_cast<int>(i);
+    return -1;
 }
 
 void MCTSNode::tag_sharp_children() {
@@ -607,6 +613,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
             node->lo = pe->lo;
             node->hi = pe->hi;
             node->end_plies = pe->end_plies;
+            node->proof_move = pe->proof_move;
         }
 
         if (node == root_.get() && params_.noise_on_ && !noise_added_) {
@@ -967,8 +974,8 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
         if (prev && bounds_live) {
             bounds_live = n->update_bounds();
             if (bounds_live && n->zobrist)
-                priors_cache().set_bounds(n->zobrist, n->proof_sig(),
-                                          n->lo, n->hi, n->end_plies);
+                priors_cache().set_bounds(n->zobrist, n->proof_sig(), n->lo,
+                                          n->hi, n->end_plies, n->proof_move);
         }
         if (prev) {
             const uint16_t old_owner = n->Qmm_is_set ? n->Qmm_best_packed : 0;

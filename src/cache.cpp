@@ -53,6 +53,7 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
         entry.lo = old.lo;
         entry.hi = old.hi;
         entry.end_plies = old.end_plies;
+        entry.proof_move = old.proof_move;
         old = std::move(entry);
         touch(it->second.second);
         return;
@@ -70,7 +71,7 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
 }
 
 void Cache::set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
-                       int16_t end_plies) {
+                       int16_t end_plies, uint16_t proof_move) {
     std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it == map_.end()) return;
@@ -79,6 +80,8 @@ void Cache::set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
     e.lo = lo;
     e.hi = hi;
     e.end_plies = end_plies;
+    e.proof_move = proof_move;
+    touch(it->second.second);
 }
 
 void Cache::clear() {

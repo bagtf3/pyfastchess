@@ -482,6 +482,10 @@ PYBIND11_MODULE(_core, m) {
           .def_property_readonly("lo",        [](const MCTSNode& n){ return int(n.lo); })
           .def_property_readonly("hi",        [](const MCTSNode& n){ return int(n.hi); })
           .def_property_readonly("end_plies", [](const MCTSNode& n){ return int(n.end_plies); })
+          .def_property_readonly("proof_move", [](const MCTSNode& n){
+               return n.proof_move ? backend::Board::uci_from_packed(n.proof_move)
+                                   : std::string();
+          })
           .def_property_readonly("value", [](const MCTSNode& n){
                return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
           })
