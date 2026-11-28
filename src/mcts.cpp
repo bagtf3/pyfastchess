@@ -436,6 +436,10 @@ void MCTSTree::apply_params(const SearchParams& p) {
         throw std::invalid_argument("search params: sharp_M must be > 0");
     if (p.qmm_gate < 0)
         throw std::invalid_argument("search params: qmm_gate must be >= 0");
+    if (p.scout_nodes < 1 || p.scout_wide_plies < 0 || p.scout_sparse_plies < 0)
+        throw std::invalid_argument(
+            "search params: scout_nodes must be >= 1, scout_wide_plies and "
+            "scout_sparse_plies >= 0");
     if (p.ctrl_enable) {
         if (!controller_model())
             throw std::invalid_argument(
@@ -611,6 +615,11 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         expand_with_priors(node, pe->priors);
         if (pe->has_bounds && !load_bounds(node, key))
             priors_cache().set_has_bounds(key, false);
+        node->scouted = node->scouted || pe->scouted;
+        if (!node->scouted) {
+            scout_leaf(node, key, scout_limits());
+            if (node->scouted) priors_cache().set_scouted(key);
+        }
 
         if (node == root_.get() && params_.noise_on_ && !noise_added_) {
             apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
@@ -631,6 +640,15 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     // if here we need to expand. reuse the movelist from the terminal check.
     expand_with_uniform_priors(node, tom.moves);
     load_bounds(node, key);
+    scout_leaf(node, key, scout_limits());
+
+    // with sticky_bounds a cached or scouted proof below the root is exact:
+    // it backs up like a terminal and skips the network
+    if (sticky && node != start && node->is_proven()) {
+        cc.tag = CollectTag::TERMINAL;
+        back_up_along_path(node, node->proven_wdl());
+        return cc;
+    }
 
     // Raw cache fast-path (preds already exist; resolve immediately).
     const RawEntry* re = raw_policy_cache().lookup(key);
@@ -833,6 +851,7 @@ void MCTSTree::apply_result(
 
         uint64_t key = (node->zobrist != 0) ? node->zobrist : node_key(node->board);
         e.has_bounds = mate_cache().contains(key);
+        e.scouted = node->scouted;
         priors_cache().insert(key, std::move(e));
     }
 
@@ -2224,6 +2243,39 @@ bool MCTSTree::load_bounds(MCTSNode* node, uint64_t key) {
         node->proof_move = me.proof_move;
     }
     return true;
+}
+
+ScoutLimits MCTSTree::scout_limits() const {
+    ScoutLimits lim;
+    lim.nodes = params_.scout_nodes;
+    lim.wide_plies = params_.scout_wide_plies;
+    lim.sparse_plies = params_.scout_sparse_plies;
+    lim.loss = params_.scout_loss;
+    return lim;
+}
+
+void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const ScoutLimits& lim) {
+    const SearchParams& p = params_;
+    if (!p.scout_enable || node->scouted || node->is_proven()) return;
+    if (node->parent && std::fabs(node->parent->Q) < p.scout_gate) return;
+    node->scouted = true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const ScoutResult r = mate_scout(node->board, lim);
+    ScoutStats& s = scout_stats_;
+    s.us += std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t0).count();
+    ++s.calls;
+    s.nodes += r.nodes;
+    if (!r.result) return;
+    ++(r.result > 0 ? s.wins : s.losses);
+
+    const int8_t v = static_cast<int8_t>((r.result > 0) == (node->stm_pov > 0.0f) ? 1 : -1);
+    node->lo = node->hi = v;
+    node->end_plies = static_cast<int16_t>(r.plies);
+    node->proof_move = r.move;
+    mate_cache().insert(key, {node->proof_sig(), v, v, node->end_plies, r.move});
+    priors_cache().set_has_bounds(key, true);
 }
 
 

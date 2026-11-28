@@ -48,6 +48,7 @@ struct CacheEntry {
     float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
     int visits = 0;           // node visit count when this entry was last written
     bool has_bounds = false;  // hint: the mate cache may hold bounds for this key
+    bool scouted = false;     // the mate scout has run on this position
 };
 static_assert(sizeof(CacheEntry) == 48, "CacheEntry layout");
 
@@ -108,6 +109,8 @@ public:
 
     // sets has_bounds on an existing entry; a miss does nothing
     void set_has_bounds(uint64_t key, bool has_bounds);
+    // sets scouted on an existing entry; a miss does nothing
+    void set_scouted(uint64_t key);
 
     // clear cache and reset counters
     void clear();

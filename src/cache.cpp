@@ -70,6 +70,12 @@ void Cache::set_has_bounds(uint64_t key, bool has_bounds) {
     if (it != map_.end()) it->second.first.has_bounds = has_bounds;
 }
 
+void Cache::set_scouted(uint64_t key) {
+    std::lock_guard<std::mutex> g(mutex_);
+    auto it = map_.find(key);
+    if (it != map_.end()) it->second.first.scouted = true;
+}
+
 void Cache::clear() {
     std::lock_guard<std::mutex> g(mutex_);
     map_.clear();

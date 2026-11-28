@@ -20,6 +20,7 @@
 #include "backend.hpp"
 #include "controller.hpp"
 #include "singleton_registry.hpp"
+#include "scout.hpp"
 
 // forward decl so CollectCounts can hold a MCTSNode*
 struct MCTSNode;
@@ -101,6 +102,13 @@ struct CollectResults {
 //   selection skips proven-lost children, and a proven root plays and sends
 //   every visit to its proof_move; the stop rules still end the search.
 //   Bounds and proof moves are tracked, and cached, either way.
+// scout: the mate scout (scout.hpp) runs once on a fresh leaf whose parent's
+//   |Q| is at least scout_gate (0 = every leaf; the root always qualifies),
+//   and once per position while its priors-cache entry lives. scout_nodes,
+//   scout_wide_plies, scout_sparse_plies and scout_loss are the default
+//   ScoutLimits. A proof sets the leaf's bounds and goes into the mate cache;
+//   with sticky_bounds the leaf is then exact and never reaches the network,
+//   without it the leaf is evaluated as usual and only the bounds are kept.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
@@ -146,7 +154,14 @@ struct CollectResults {
     X(float, ctrl_ext_slope,           0.6666667f)                          \
     X(float, ctrl_ext_pruning,         0.5f)                                \
     X(bool,  ctrl_record,              false)                               \
-    X(bool,  checkin_break,            false)                                   X(bool,  sticky_bounds,            false)
+    X(bool,  checkin_break,            false)                               \
+    X(bool,  sticky_bounds,            false)                               \
+    X(bool,  scout_enable,             false)                               \
+    X(float, scout_gate,               0.75f)                               \
+    X(int,   scout_nodes,              10000)                               \
+    X(int,   scout_wide_plies,         0)                                   \
+    X(int,   scout_sparse_plies,       7)                                   \
+    X(bool,  scout_loss,               false)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -312,6 +327,7 @@ struct MCTSNode {
     bool update_bounds() noexcept;
     // Index of proof_move in ordered_children; -1 when there is none.
     int proven_child() const noexcept;
+    bool scouted = false;   // the mate scout has run on this position
 
     mutable std::atomic<int> performance_penalty{0};
     // Must-visit move as a packed chess::Move; 0 = none. One atomic word, so
@@ -487,6 +503,13 @@ public:
     // matches the node's history; false when the mate cache has no entry.
     static bool load_bounds(MCTSNode* node, uint64_t key);
 
+    // Mate scout cost and results over this tree's life.
+    struct ScoutStats {
+        uint64_t calls = 0, nodes = 0, wins = 0, losses = 0;
+        double us = 0.0;
+    };
+    const ScoutStats& scout_stats() const { return scout_stats_; }
+
     // Boost-decided selections this move, bucketed by the depth of the node
     // doing the selecting (0 = root). Last bucket collects everything deeper.
     static constexpr size_t kSharpDepths = 8;
@@ -555,6 +578,13 @@ private:
     std::atomic<uint64_t> orphan_nodes_{0};
 
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
+
+    ScoutStats scout_stats_;
+    // The scout params as ScoutLimits, the default for scout_leaf.
+    ScoutLimits scout_limits() const;
+    // Runs the scout on a fresh leaf when the gate allows it; a proof sets
+    // the node's bounds and writes the mate cache under key.
+    void scout_leaf(MCTSNode* node, uint64_t key, const ScoutLimits& lim);
 
     int qmm_gate_visits() const { return std::max(1, params_.qmm_gate); }
     void on_qmm_new_best(MCTSNode* n);

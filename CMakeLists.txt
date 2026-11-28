@@ -14,6 +14,7 @@ pybind11_add_module(pyfastchess._core
     src/cache.cpp
     src/singleton_registry.cpp
     src/controller.cpp
+    src/scout.cpp
 )
 
 # ONNX Runtime (CPU) for the search controller: the official

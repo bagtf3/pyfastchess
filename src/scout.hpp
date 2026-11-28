@@ -1,0 +1,28 @@
+#pragma once
+#include <cstdint>
+#include "backend.hpp"
+
+// Mate scout: a proof search with no network for a forced mate from a
+// position, under the game's own terminal rules (terminal_or_legal_moves on
+// the board and its history, so repetitions and the fifty-move rule count).
+// The defender always plays every legal move. The attacker plays every move
+// on the first wide_plies plies, then checks, captures and promotions for
+// sparse_plies more; on its last ply only checks, the only moves that can
+// mate. Iterative deepening, so a proof is the shortest mate under those
+// moves. One node budget covers the whole call; a search that runs out
+// emits only a proof it had already completed.
+struct ScoutLimits {
+    int nodes = 0;          // positions pushed, over every depth and direction
+    int wide_plies = 0;
+    int sparse_plies = 0;
+    bool loss = false;      // also try to prove the side to move gets mated
+};
+
+struct ScoutResult {
+    int result = 0;         // side-to-move POV: +1 mates, -1 gets mated, 0 none
+    int plies = 0;          // plies to mate when result != 0
+    uint16_t move = 0;      // packed: the mating move, or the longest defence
+    uint64_t nodes = 0;
+};
+
+ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim);

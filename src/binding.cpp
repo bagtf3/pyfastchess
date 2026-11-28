@@ -10,6 +10,7 @@
 #include "mcts.hpp"
 #include "cache.hpp"
 #include "singleton_registry.hpp"
+#include "scout.hpp"
 
 namespace py = pybind11;
 
@@ -747,6 +748,17 @@ PYBIND11_MODULE(_core, m) {
                return d;
           }, "PUCT's value term (white-POV, vscale and contempt applied) for the root "
              "and each root child with a completed backup. Read-only; for checks.")
+          .def("get_scout_stats", [](const MCTSTree& t) {
+               const auto& s = t.scout_stats();
+               py::dict d;
+               d["calls"] = s.calls;
+               d["nodes"] = s.nodes;
+               d["wins"] = s.wins;
+               d["losses"] = s.losses;
+               d["ms"] = s.us / 1000.0;
+               return d;
+          }, "Mate scout calls, nodes, proofs (wins / losses, STM-POV at the "
+             "leaf) and time over this tree's life.")
           .def("get_ctrl_summary", [](const MCTSTree& t) {
                const auto& c = t.ctrl_summary();
                py::dict d;
@@ -956,6 +968,39 @@ PYBIND11_MODULE(_core, m) {
           });
 
           m.def("mate_cache_clear", []() { mate_cache_clear(); });
+
+          m.def("mate_cache_lookup", [](uint64_t key) -> py::object {
+               MateEntry me;
+               if (!mate_cache().lookup(key, me)) return py::none();
+               py::dict d;
+               d["proof_sig"] = me.proof_sig;
+               d["lo"] = int(me.lo);
+               d["hi"] = int(me.hi);
+               d["end_plies"] = int(me.end_plies);
+               d["proof_move"] = me.proof_move
+                    ? backend::Board::uci_from_packed(me.proof_move) : std::string();
+               return d;
+          }, py::arg("key"), "The mate cache entry for key, or None.");
+
+          m.def("mate_scout", [](const backend::Board& b, int nodes, int wide_plies,
+                                 int sparse_plies, bool loss) {
+               ScoutLimits lim;
+               lim.nodes = nodes;
+               lim.wide_plies = wide_plies;
+               lim.sparse_plies = sparse_plies;
+               lim.loss = loss;
+               const ScoutResult r = mate_scout(b, lim);
+               py::dict d;
+               d["result"] = r.result;
+               d["plies"] = r.plies;
+               d["move"] = r.move ? backend::Board::uci_from_packed(r.move) : std::string();
+               d["nodes"] = r.nodes;
+               return d;
+          }, py::arg("board"), py::arg("nodes") = 10000, py::arg("wide_plies") = 0,
+             py::arg("sparse_plies") = 7, py::arg("loss") = false,
+             "Mate scout on board (see scout.hpp). result is STM-POV: +1 mates "
+             "in plies, -1 gets mated in plies, 0 no proof; move is the mating "
+             "move or the longest defence.");
 
           m.attr("BOARD_FEATURE_NAMES") = std::vector<std::string>{
                "hmc", "reps", "fullmove", "last_capture",
