@@ -97,6 +97,9 @@ struct CollectResults {
 //     own value back.
 //   ctrl_record keeps every check-in for get_ctrl_record; checkin_break makes
 //   collect_many_leaves return at each check-in.
+// sticky_bounds: a proven node (lo == hi) is an exact leaf below the root,
+//   selection skips proven-lost children, a proven root plays and searches
+//   its proven_child. The bounds are tracked either way.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
@@ -142,7 +145,7 @@ struct CollectResults {
     X(float, ctrl_ext_slope,           0.6666667f)                          \
     X(float, ctrl_ext_pruning,         0.5f)                                \
     X(bool,  ctrl_record,              false)                               \
-    X(bool,  checkin_break,            false)
+    X(bool,  checkin_break,            false)                                   X(bool,  sticky_bounds,            false)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -183,6 +186,9 @@ struct ChildDetail {
     int   forced_N = 0;    // visits a Qmm new-best force decided
     int   n_done = 0;      // completed backups
     float Q_eff = 0.0f;    // Q after contempt (white-POV)
+    int   lo = -1;         // proven bounds (white-POV) and plies to the end
+    int   hi = 1;
+    int   end_plies = 0;
 };
 
 struct PVItem {
@@ -283,6 +289,27 @@ struct MCTSNode {
     bool is_inflight = false;
     bool  is_terminal = false;
 
+    // Proven result bounds (white-POV, -1/0/+1); proven when lo == hi, with
+    // end_plies the plies to the game's end. Set by backup from children.
+    int8_t lo = -1;
+    int8_t hi = 1;
+    int16_t end_plies = 0;
+    bool is_proven() const noexcept { return lo == hi; }
+    // Mixed hashes of the positions since the last irreversible move. With
+    // the exact halfmove clock it fixes every repetition and fifty-move
+    // outcome below this node, so bounds are shared only on a matching sig.
+    uint64_t window_sum = 0;
+    uint64_t proof_sig() const noexcept;
+    WDL proven_wdl() const noexcept {
+        return lo > 0 ? WDL{1.0f, 0.0f, 0.0f}
+             : lo < 0 ? WDL{0.0f, 0.0f, 1.0f} : WDL{0.0f, 1.0f, 0.0f};
+    }
+    // Tightens the bounds from the children, never loosening; true when they
+    // changed.
+    bool update_bounds() noexcept;
+    // Proven root's move: the shortest win or the longest loss; -1 otherwise.
+    int proven_child() const noexcept;
+
     mutable std::atomic<int> performance_penalty{0};
     // Must-visit move as a packed chess::Move; 0 = none. One atomic word, so
     // the old write-in-progress state machine and its spin loop are gone.
@@ -308,18 +335,20 @@ struct MCTSNode {
     // --- Priors / children ---
     // Canonical child entry: owner of optional child subtree, prior, and UCI string.
     // This is the single source-of-truth for both ordering and the prior values.
+    // 16 bytes: the two bitfields share one word
     struct ChildEntry {
-        uint16_t move_idx = 0xFFFF;         // policy-space index (1858 domain); 0xFFFF = unset
+        uint16_t move_idx : 11;             // policy-space index (1858 domain)
+        uint16_t sharp : 2;                 // capture + check, 0..2; set by tag_sharp_children
         uint16_t packed_move = 0;           // chess-space; feeds makeMove with no parsing
-        uint8_t sharp = 0;                  // capture + check, 0..2; set by tag_sharp_children
+        f16 prior;                          // fudged prior (post uniform_eps, floors, clip)
+        f16 raw_prior;                      // raw softmax prior (post softmax, pre fudging)
         std::unique_ptr<MCTSNode> child;    // nullable; lazy-instantiated child
-        float prior = 0.0f;                 // fudged prior (post uniform_eps, floors, clip)
-        float raw_prior = 0.0f;             // raw softmax prior (post softmax, pre fudging)
 
-        ChildEntry() = default;
+        ChildEntry() : move_idx(NO_MOVE_IDX), sharp(0) {}
         ChildEntry(uint16_t idx, uint16_t packed, float p = 0.0f, float rp = 0.0f)
-            : move_idx(idx), packed_move(packed), child(nullptr), prior(p), raw_prior(rp) {}
+            : move_idx(idx), sharp(0), packed_move(packed), prior(p), raw_prior(rp) {}
     };
+    static_assert(sizeof(ChildEntry) == 16, "ChildEntry packing");
 
     // Authoritative, ordered list of children.
     // - Entries may have child == nullptr (lazy creation).

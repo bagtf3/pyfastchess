@@ -91,7 +91,7 @@ size_t RawPolicyCache::capacity() const {
 // ---------- Singletons (priors, raw) ----------
 // create static Cache objects with requested capacities
 Cache& priors_cache() {
-    static Cache c(1000000);
+    static Cache c(1200000);
     return c;
 }
 

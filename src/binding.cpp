@@ -441,7 +441,10 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("Qmm",            &ChildDetail::Qmm)
           .def_readonly("forced_N",       &ChildDetail::forced_N)
           .def_readonly("n_done",         &ChildDetail::n_done)
-          .def_readonly("Q_eff",          &ChildDetail::Q_eff);
+          .def_readonly("Q_eff",          &ChildDetail::Q_eff)
+          .def_readonly("lo",             &ChildDetail::lo)
+          .def_readonly("hi",             &ChildDetail::hi)
+          .def_readonly("end_plies",      &ChildDetail::end_plies);
 
      py::class_<PVItem>(m, "PVItem")
           .def_readonly("uci", &PVItem::uci)
@@ -475,6 +478,10 @@ PYBIND11_MODULE(_core, m) {
           .def_property_readonly("uci",    [](const MCTSNode& n){ return n.uci_str(); })
           .def_property_readonly("is_expanded", [](const MCTSNode& n){ return n.is_expanded; })
           .def_property_readonly("is_terminal",   [](const MCTSNode& n){ return n.is_terminal; })
+          // proven bounds (white-POV) and plies to the end once lo == hi
+          .def_property_readonly("lo",        [](const MCTSNode& n){ return int(n.lo); })
+          .def_property_readonly("hi",        [](const MCTSNode& n){ return int(n.hi); })
+          .def_property_readonly("end_plies", [](const MCTSNode& n){ return int(n.end_plies); })
           .def_property_readonly("value", [](const MCTSNode& n){
                return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
           })
@@ -503,7 +510,7 @@ PYBIND11_MODULE(_core, m) {
           .def("get_prior", [](const MCTSNode& n, const std::string& uci){
                const uint16_t want = n.board.packed_from_uci(uci);
                for (const auto &ce : n.ordered_children) {
-                    if (ce.packed_move == want) return ce.prior;
+                    if (ce.packed_move == want) return static_cast<float>(ce.prior);
                }
                return 0.0f;
           }, py::arg("move_uci"))
@@ -518,7 +525,8 @@ PYBIND11_MODULE(_core, m) {
           .def("priors", [](const MCTSNode& n){
                py::dict out;
                for (const auto &ce : n.ordered_children) {
-                    out[py::str(backend::Board::uci_from_packed(ce.packed_move))] = ce.prior;
+                    out[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
+                         static_cast<float>(ce.prior);
                }
                return out;
           });
@@ -652,7 +660,7 @@ PYBIND11_MODULE(_core, m) {
                     entries.reserve(move_priors.size());
                     for (const auto& p : move_priors) {
                         const uint16_t packed = node->board.packed_from_uci(p.first);
-                        uint16_t midx = 0xFFFF;
+                        uint16_t midx = NO_MOVE_IDX;
                         for (const auto& ce : node->ordered_children)
                             if (ce.packed_move == packed) { midx = ce.move_idx; break; }
                         entries.push_back({packed, midx, p.second, 0.0f});

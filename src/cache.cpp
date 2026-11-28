@@ -47,8 +47,13 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
     std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it != map_.end()) {
-        // replace existing entry (move assignment)
-        it->second.first = std::move(entry);
+        // replace existing entry (move assignment), keeping its bounds
+        CacheEntry& old = it->second.first;
+        entry.proof_sig = old.proof_sig;
+        entry.lo = old.lo;
+        entry.hi = old.hi;
+        entry.end_plies = old.end_plies;
+        old = std::move(entry);
         touch(it->second.second);
         return;
     }
@@ -62,6 +67,18 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
         map_.erase(old_key);
         ++evictions_;
     }
+}
+
+void Cache::set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
+                       int16_t end_plies) {
+    std::lock_guard<std::mutex> g(mutex_);
+    auto it = map_.find(key);
+    if (it == map_.end()) return;
+    CacheEntry& e = it->second.first;
+    e.proof_sig = sig;
+    e.lo = lo;
+    e.hi = hi;
+    e.end_plies = end_plies;
 }
 
 void Cache::clear() {

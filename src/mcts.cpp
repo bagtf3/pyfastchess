@@ -18,6 +18,13 @@ static inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+static inline uint64_t mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
 
 MCTSNode::MCTSNode(
     const backend::Board& b,
@@ -38,6 +45,20 @@ MCTSNode::MCTSNode(
 
     last_visit = 0;
     visit_share = 0.0f;
+
+    // a sum, not a xor, so a position seen twice counts twice
+    if (b.halfmove_clock() == 0) return;
+    if (parent) {
+        window_sum = parent->window_sum + mix64(parent->board.raw_board().hash());
+        return;
+    }
+    backend::Board walk = b;
+    for (int i = 0; i < static_cast<int>(b.halfmove_clock()) && walk.unmake(); ++i)
+        window_sum += mix64(walk.raw_board().hash());
+}
+
+uint64_t MCTSNode::proof_sig() const noexcept {
+    return window_sum + mix64(0xB0D5ULL + board.halfmove_clock());
 }
 
 void MCTSNode::update_visit_share(int current_visit, bool with_visit) {
@@ -82,6 +103,12 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
         ce.child = std::move(up);
         return ch;
     };
+
+    // a proven node is selected from only as the root
+    if (p.sticky_bounds) {
+        const int pc = proven_child();
+        if (pc >= 0) return get_or_create_child(ordered_children[pc]);
+    }
 
     // forced visit if we found a mate. no PUCT. A mate always beats a
     // pending Qmm force, which is dropped.
@@ -130,6 +157,11 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
 
     bool do_prune = p.pruning_on_ && (cap_sz == n_child) && (parent == nullptr);
 
+    auto proven_lost = [&](const MCTSNode* ch) {
+        return p.sticky_bounds && ch && ch->is_proven() && ch->lo * pov_sign < 0.0f;
+    };
+    bool skipped_lost = false;
+
     // remaining sims to sims_max with a small floor for safety
     const float remaining = do_prune
         ? std::max(10.0f, static_cast<float>(p.sims_max) - parentN) : 0.0f;
@@ -159,7 +191,11 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
         const int n_int = ch ? static_cast<int>(ch->visit_count()) : 0;
         const float n = static_cast<float>(n_int);
         unseen_visits -= n_int;
-        
+        if (proven_lost(ch)) {
+            skipped_lost = true;
+            continue;
+        }
+
         if (ch) have_seen_any = true;
         tested += 1;
 
@@ -221,6 +257,17 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
         }
     }
 
+    // every scanned child lost: the first one that is not, past the cap too
+    if (best_idx == SIZE_MAX && skipped_lost) {
+        for (size_t i = 0; i < n_child; ++i) {
+            const MCTSNode* ch = ordered_children[i].child.get();
+            if (proven_lost(ch)) continue;
+            best_idx = i;
+            best_child = const_cast<MCTSNode*>(ch);
+            break;
+        }
+    }
+
     if (best_idx == SIZE_MAX) {
         if (do_prune && max_visits_idx >= 0) {
             best_idx = static_cast<size_t>(max_visits_idx);
@@ -243,6 +290,63 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
     }
 
     return best_child;
+}
+
+bool MCTSNode::update_bounds() noexcept {
+    if (ordered_children.empty()) return false;
+
+    // side to move's POV; a child not yet created is unbounded
+    const int s = stm_pov > 0.0f ? 1 : -1;
+    int best_lo = -1, best_hi = -1;
+    int win_plies = std::numeric_limits<int>::max(), max_plies = 0;
+    for (const auto& ce : ordered_children) {
+        const MCTSNode* ch = ce.child.get();
+        const int clo = ch ? (s > 0 ? ch->lo : -ch->hi) : -1;
+        const int chi = ch ? (s > 0 ? ch->hi : -ch->lo) : 1;
+        best_lo = std::max(best_lo, clo);
+        best_hi = std::max(best_hi, chi);
+        if (!ch) continue;
+        if (clo > 0) win_plies = std::min(win_plies, static_cast<int>(ch->end_plies));
+        max_plies = std::max(max_plies, static_cast<int>(ch->end_plies));
+    }
+
+    // intersect with the held bounds, which may come from the cache
+    const int8_t nlo = std::max(lo, static_cast<int8_t>(s > 0 ? best_lo : -best_hi));
+    const int8_t nhi = std::min(hi, static_cast<int8_t>(s > 0 ? best_hi : -best_lo));
+    if (nlo > nhi) return false;
+
+    // a win takes the shortest proven win; a loss, every child lost, the
+    // longest; a held proof of the same result keeps the shorter of the two
+    int plies = 0;
+    if (nlo == nhi && nlo != 0) {
+        const bool won = s * nlo > 0;
+        plies = std::numeric_limits<int>::max();
+        if (won ? best_lo > 0 : best_hi < 0)
+            plies = 1 + (won ? win_plies : max_plies);
+        if (is_proven() && lo == nlo) plies = std::min(plies, static_cast<int>(end_plies));
+    }
+    if (nlo == lo && nhi == hi && plies == end_plies) return false;
+    lo = nlo;
+    hi = nhi;
+    end_plies = static_cast<int16_t>(plies);
+    return true;
+}
+
+int MCTSNode::proven_child() const noexcept {
+    if (!is_proven() || lo == 0) return -1;
+    const int s = stm_pov > 0.0f ? 1 : -1;
+    const bool won = s * lo > 0;
+    int best = -1;
+    int best_plies = 0;
+    for (size_t i = 0; i < ordered_children.size(); ++i) {
+        const MCTSNode* ch = ordered_children[i].child.get();
+        if (!ch || !ch->is_proven() || s * ch->lo != (won ? 1 : -1)) continue;
+        if (best < 0 || (won ? ch->end_plies < best_plies : ch->end_plies > best_plies)) {
+            best = static_cast<int>(i);
+            best_plies = ch->end_plies;
+        }
+    }
+    return best;
 }
 
 void MCTSNode::tag_sharp_children() {
@@ -400,8 +504,11 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
     uint32_t cur_epoch = tree_epoch_;
 
-    // descend while expanded and has children (now uses ordered_children)
-    while (node->is_expanded && !node->ordered_children.empty()) {
+    // descend while expanded and has children; with sticky_bounds a proven
+    // node below the start is an exact leaf
+    const bool sticky = params_.sticky_bounds;
+    while (node->is_expanded && !node->ordered_children.empty() &&
+           !(sticky && node != start && node->is_proven())) {
         // If this node is expanded but still missing real priors, it may be an
         // orphan from an epoch bump. Requeue to rescue. (basically never happens)
         if (!node->children_have_priors && node->queued_epoch != cur_epoch) {
@@ -459,6 +566,13 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         return cc;
     }
 
+    // Proven: backs up its exact result like a terminal
+    if (sticky && node->is_proven()) {
+        cc.tag = CollectTag::TERMINAL;
+        back_up_along_path(node, node->proven_wdl());
+        return cc;
+    }
+
     // Fresh terminal? catches repetition draws and similar.
     // One movegen here; on a priors-cache miss the movelist is reused for
     // expansion below instead of generating a second time.
@@ -471,6 +585,8 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         else if (tv_f < 0.0f)  node->value = WDL{0.0f, 0.0f, 1.0f};
         else                   node->value = WDL{0.0f, 1.0f, 0.0f};
         node->Qema = tv_f;
+        node->lo = node->hi = static_cast<int8_t>(tv_f > 0.0f ? 1 : tv_f < 0.0f ? -1 : 0);
+        node->end_plies = 0;
         cc.tag = CollectTag::TERMINAL;
         back_up_along_path(node, node->value);
         return cc;
@@ -487,16 +603,23 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // expand with cached priors (placeholders; lazy children)
         // expand_with_priors should set children_have_priors = true
         expand_with_priors(node, pe->priors);
+        if (pe->proof_sig == node->proof_sig()) {
+            node->lo = pe->lo;
+            node->hi = pe->hi;
+            node->end_plies = pe->end_plies;
+        }
 
         if (node == root_.get() && params_.noise_on_ && !noise_added_) {
             apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
             noise_added_ = true;
         }
 
-        // N was already incremented during descent; just backprop the cached value.
+        // N was already incremented during descent; just backprop the cached
+        // value, or with sticky_bounds the exact result of a proven entry
         node->value = pe->wdl;
         node->Qema  = pe->value;   // pe->value = win - loss scalar
-        back_up_along_path(node, node->value);
+        back_up_along_path(node, sticky && node->is_proven() ? node->proven_wdl()
+                                                             : node->value);
 
         cc.tag = CollectTag::CACHED;
         return cc;
@@ -811,8 +934,12 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
     if (!leaf) return;
 
     // raw throughout; vscale applies only at selection (select_q). The leaf
-    // decides network vs terminal for every node on the path.
-    const bool is_terminal = leaf->is_terminal;
+    // decides network vs terminal for every node on the path; with
+    // sticky_bounds a proven leaf counts as a terminal. Bounds move up, and
+    // into the cache, while they keep changing.
+    const bool is_terminal = leaf->is_terminal ||
+                             (params_.sticky_bounds && leaf->is_proven());
+    bool bounds_live = leaf->is_proven();
     const float v_scalar = wdl.win - wdl.loss;
     MCTSNode* last = nullptr;
 
@@ -837,6 +964,12 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
         ++n->n_done;
         // Pending descents affect U through N, but do not dilute the value mean.
         n->Q = n->W / static_cast<float>(n->n_done);
+        if (prev && bounds_live) {
+            bounds_live = n->update_bounds();
+            if (bounds_live && n->zobrist)
+                priors_cache().set_bounds(n->zobrist, n->proof_sig(),
+                                          n->lo, n->hi, n->end_plies);
+        }
         if (prev) {
             const uint16_t old_owner = n->Qmm_is_set ? n->Qmm_best_packed : 0;
             qmm_update(n, prev, qmm_gate_visits(), params_.qmm_min_visits);
@@ -1248,7 +1381,12 @@ MCTSTree::build_priors(MCTSNode* node, const RawEntry* re, float q_stm) const
     const auto& policy_vec = re->p_policy;
     const auto& pairs = node->ordered_children;
 
-    std::vector<PriorEntry> built_priors;
+    // fudged in fp32, stored as PriorEntry at the end
+    struct BuildPrior {
+        uint16_t packed_move, move_idx;
+        float prior, raw_prior;
+    };
+    std::vector<BuildPrior> built_priors;
     built_priors.reserve(pairs.size());
 
     float max_logit = -1e30f;
@@ -1365,7 +1503,11 @@ MCTSTree::build_priors(MCTSNode* node, const RawEntry* re, float q_stm) const
         }
     }
 
-    return built_priors;
+    std::vector<PriorEntry> out;
+    out.reserve(built_priors.size());
+    for (const auto& mp : built_priors)
+        out.push_back({mp.packed_move, mp.move_idx, mp.prior, mp.raw_prior});
+    return out;
 }
 
 
@@ -1522,13 +1664,21 @@ std::pair<std::string, const MCTSNode*> MCTSTree::best() const {
     const MCTSNode* r = root_.get();
     if (!r || r->ordered_children.empty()) return {"", nullptr};
 
+    if (params_.sticky_bounds) {
+        const int pc = r->proven_child();
+        if (pc >= 0) {
+            const auto& ce = r->ordered_children[pc];
+            return { backend::Board::uci_from_packed(ce.packed_move), ce.child.get() };
+        }
+    }
+
     // most visited, ties broken as ranked_children does. The child is
     // nullptr when nothing under the root has been visited yet, so the move
     // comes off the ChildEntry.
     const auto top = ranked_children(root_.get(), 1);
     if (top.empty()) return {"", nullptr};
     const auto& ce = r->ordered_children[top[0]];
-    if (ce.move_idx == 0xFFFF) return {"", nullptr};
+    if (ce.move_idx == NO_MOVE_IDX) return {"", nullptr};
     return { backend::Board::uci_from_packed(ce.packed_move), ce.child.get() };
 }
 
@@ -1570,6 +1720,9 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             cd.forced_N = ch->forced_N;
             cd.n_done = ch->n_done;
             cd.Q_eff = ch->Q_eff;
+            cd.lo = ch->lo;
+            cd.hi = ch->hi;
+            cd.end_plies = ch->end_plies;
         }
 
         out.push_back(std::move(cd));
@@ -1624,7 +1777,7 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
     for (int depth = 0; depth < max_len; ++depth) {
         if (node->ordered_children.empty()) break;
 
-        uint16_t best_idx = 0xFFFF;
+        uint16_t best_idx = NO_MOVE_IDX;
         const MCTSNode* best_ch = nullptr;
         int best_N = -1;
         float best_prior = 0.0f;
@@ -1658,7 +1811,7 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
             }
         }
 
-        if (best_idx == 0xFFFF || best_N <= 0 || !best_ch) break;
+        if (best_idx == NO_MOVE_IDX || best_N <= 0 || !best_ch) break;
 
         float qmm = best_ch->Q;
         if (!qmm_cand(best_ch, qmm_gate_visits(), qmm)) qmm_cand(best_ch, 1, qmm);
@@ -1840,7 +1993,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
             const float lp = std::log(p);
             h -= p * lp;
             sq += p * p;
-            kl += p * (lp - std::log(std::max(ce.raw_prior, CK_PRIOR_FLOOR)));
+            kl += p * (lp - std::log(std::max(static_cast<float>(ce.raw_prior), CK_PRIOR_FLOOR)));
         }
         dist[0] = visited > 1 ? h / std::log(static_cast<float>(visited)) : 0.0f;
         dist[1] = 1.0f / sq / CK_EFF_VISITED;
@@ -2089,7 +2242,7 @@ std::unique_ptr<MCTSNode> make_expanded_node(
     auto node = std::make_unique<MCTSNode>(b);
     node->ordered_children.reserve(raw_priors.size());
     for (const auto& [packed, p] : raw_priors)
-        node->ordered_children.emplace_back(0xFFFF, packed, p, p);
+        node->ordered_children.emplace_back(NO_MOVE_IDX, packed, p, p);
     node->value = wdl_white_pov;
     node->children_have_priors = true;
     node->is_expanded = true;

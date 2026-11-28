@@ -59,19 +59,7 @@ def test_controller_off_matches_golden():
         children, root_n = root_summary(tree)
         got = json.loads(json.dumps({"root_n": root_n, "stop": tree.es_stop_reason,
                                      "children": children}))
-        vs = params.get("vscale", 1.0)
-        if vs == 1.0:
-            assert got == gold[name], name
-            continue
-        # the golden file stores vscaled Q; Q is raw and vscale only steers
-        # selection, so the search is the same and Q * vscale matches
-        want = gold[name]
-        assert (got["root_n"], got["stop"]) == (want["root_n"], want["stop"]), name
-        assert got["children"].keys() == want["children"].keys(), name
-        for uci, (n, n_done, q) in got["children"].items():
-            wn, wd, wq = want["children"][uci]
-            assert (n, n_done) == (wn, wd), (name, uci)
-            assert q * vs == pytest.approx(wq, abs=1e-6), (name, uci)
+        assert got == gold[name], name
 
 
 def test_model_parity_with_pytorch():

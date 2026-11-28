@@ -13,7 +13,7 @@
 
 // Process-global singletons used by MCTS.
 //
-// priors_cache()      LRU Cache, 1M capacity.
+// priors_cache()      LRU Cache, 1.2M capacity.
 //                     Stores "fudged" priors + NN value keyed by zobrist.
 //                     "Fudged" = raw NN softmax output after uniform_eps mixing
 //                     (blends in a flat uniform prior) and prior_clip_max clipping
@@ -88,7 +88,7 @@ private:
 };
 
 // ---------------- Singletons accessors ----------------
-Cache& priors_cache();          // LRU cache, 1M capacity
+Cache& priors_cache();          // LRU cache, 1.2M capacity
 RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox, 48k capacity
 
 // Convenience wrappers for stats/clear (useful to expose to python)

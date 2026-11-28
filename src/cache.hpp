@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 #include <string>
+#include <immintrin.h>
 
 // WDL lives here because cache.hpp is the base header included by everything.
 // Named fields prevent silent win/loss swaps during STM flips.
@@ -15,11 +16,26 @@ struct WDL {
 };
 
 
+// IEEE half (F16C), read and written as float. The net predicts in fp16.
+struct f16 {
+    uint16_t bits = 0;
+    f16() = default;
+    f16(float x) noexcept
+        : bits(static_cast<uint16_t>(_mm_extract_epi16(
+              _mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT), 0))) {}
+    operator float() const noexcept {
+        return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)));
+    }
+};
+
+// unset policy index; fits the 11-bit ChildEntry field
+constexpr uint16_t NO_MOVE_IDX = 0x7FF;
+
 struct PriorEntry {
     uint16_t packed_move = 0;    // chess-space; feeds makeMove with no parsing
-    uint16_t move_idx = 0xFFFF;  // policy-space index (1858 domain); 0xFFFF = unset
-    float prior = 0.0f;          // fudged prior (post uniform_eps, floors, clip)
-    float raw_prior = 0.0f;      // raw softmax prior (post softmax, pre fudging)
+    uint16_t move_idx = NO_MOVE_IDX;  // policy-space index (1858 domain)
+    f16 prior;                   // fudged prior (post uniform_eps, floors, clip)
+    f16 raw_prior;               // raw softmax prior (post softmax, pre fudging)
 };
 
 // Priors cache entry: fudged priors for all legal moves + NN leaf WDL.
@@ -31,10 +47,15 @@ struct CacheEntry {
     WDL wdl;                  // NN leaf WDL (white-POV); never replaced with accumulated Q
     float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
     int visits = 0;           // node visit count when this entry was last written
+    // proven bounds (white-POV) for the history proof_sig names; see MCTSNode
+    uint64_t proof_sig = 0;
+    int8_t lo = -1;
+    int8_t hi = 1;
+    int16_t end_plies = 0;
 };
 
 // LRU priors cache: stores processed priors + NN value keyed by zobrist.
-// Long-lived across the entire session; 1M capacity.
+// Long-lived across the entire session; 1.2M capacity.
 // Fast-path: a hit in collect_one_leaf_tagged expands the node without NN inference.
 class Cache {
 public:
@@ -48,6 +69,9 @@ public:
 
     // returns pointer to entry & touches LRU; nullptr if miss
     const CacheEntry* lookup_ptr(uint64_t key);
+
+    // stores bounds on an existing entry; a miss stores nothing
+    void set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi, int16_t end_plies);
 
     // clear cache and reset counters
     void clear();
