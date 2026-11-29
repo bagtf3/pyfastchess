@@ -479,26 +479,26 @@ PYBIND11_MODULE(_core, m) {
                oss << "<MCTSNode uci="
                     << (n.packed_from_parent ? n.uci_str() : std::string("\"<root>\""))
                     << " N=" << n.visit_count()
-                    << " Q=" << n.s->Q
+                    << " Q=" << n.s->Q()
                     << " expanded=" << (n.is_expanded ? "1" : "0")
                     << ">";
                return oss.str();
           })
           // return int visits (not the atomic object)
           .def_property_readonly("N",      [](const MCTSNode &n) { return n.visit_count(); })
-          .def_property_readonly("p_win",  [](const MCTSNode& n){ return n.s->p_win; })
-          .def_property_readonly("p_draw", [](const MCTSNode& n){ return n.s->p_draw; })
-          .def_property_readonly("p_loss", [](const MCTSNode& n){ return n.s->p_loss; })
+          .def_property_readonly("p_win",  [](const MCTSNode& n){ return n.s->p_win(); })
+          .def_property_readonly("p_draw", [](const MCTSNode& n){ return n.s->p_draw(); })
+          .def_property_readonly("p_loss", [](const MCTSNode& n){ return n.s->p_loss(); })
           // completed backups: the divisor for p_win / p_draw / p_loss and W
-          .def_property_readonly("n_done", [](const MCTSNode& n){ return n.s->n_done; })
-          .def_property_readonly("W",      [](const MCTSNode& n){ return n.s->W; })
-          .def_property_readonly("Q",      [](const MCTSNode& n){ return n.s->Q; })
+          .def_property_readonly("n_done", [](const MCTSNode& n){ return n.s->n_done(); })
+          .def_property_readonly("W",      [](const MCTSNode& n){ return n.s->W(); })
+          .def_property_readonly("Q",      [](const MCTSNode& n){ return n.s->Q(); })
           .def_property_readonly("uci",    [](const MCTSNode& n){ return n.uci_str(); })
           .def_property_readonly("is_expanded", [](const MCTSNode& n){ return n.is_expanded; })
           .def_property_readonly("is_terminal",   [](const MCTSNode& n){ return n.is_terminal; })
           // proven bounds (white-POV) and plies to the end once lo == hi
-          .def_property_readonly("lo",        [](const MCTSNode& n){ return int(n.s->lo); })
-          .def_property_readonly("hi",        [](const MCTSNode& n){ return int(n.s->hi); })
+          .def_property_readonly("lo",        [](const MCTSNode& n){ return int(n.s->lo()); })
+          .def_property_readonly("hi",        [](const MCTSNode& n){ return int(n.s->hi()); })
           .def_property_readonly("end_plies", [](const MCTSNode& n){ return int(n.s->end_plies); })
           .def_property_readonly("proof_move", [](const MCTSNode& n){
                return n.proof_move ? backend::Board::uci_from_packed(n.proof_move)
@@ -561,7 +561,7 @@ PYBIND11_MODULE(_core, m) {
           .def("__repr__", [](const MCTSTree& t){
                const MCTSNode* r = t.root();
                int    N   = r ? r->visit_count() : 0;
-               float  Q   = r ? r->s->Q : 0.0f;
+               float  Q   = r ? r->s->Q() : 0.0f;
                size_t kids= r ? r->ordered_children.size() : 0;
                std::string stm = r ? t.root_board().side_to_move() : "?";
 
@@ -674,8 +674,11 @@ PYBIND11_MODULE(_core, m) {
                     for (const auto& p : move_priors) {
                         const uint16_t packed = nb.packed_from_uci(p.first);
                         uint16_t midx = NO_MOVE_IDX;
-                        for (const auto& ce : node->ordered_children)
-                            if (ce.packed_move == packed) { midx = ce.move_idx; break; }
+                        for (size_t i = 0; i < node->ordered_children.size(); ++i)
+                            if (node->ordered_children[i].packed_move == packed) {
+                                midx = node->aux[i].move_idx;
+                                break;
+                            }
                         entries.push_back({packed, midx, p.second, 0.0f});
                     }
                     t.apply_result(node, entries, wdl, cache);
@@ -743,7 +746,7 @@ PYBIND11_MODULE(_core, m) {
           })
           .def("best", [](const MCTSTree& t){
                auto [mv, n] = t.best();
-               return py::make_tuple(mv, n ? n->s->Q : 0.0f);
+               return py::make_tuple(mv, n ? n->s->Q() : 0.0f);
           })
           .def("root_child_details", &MCTSTree::root_child_details)
           .def("depth_stats",        &MCTSTree::depth_stats)
@@ -766,7 +769,7 @@ PYBIND11_MODULE(_core, m) {
                const float k = t.contempt_k();
                d["root"] = r->select_q(vs, k);
                for (const auto& ce : r->ordered_children)
-                    if (ce.child && ce.child->s->n_done > 0)
+                    if (ce.child && ce.child->s->n_done() > 0)
                          d[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
                               ce.child->select_q(vs, k);
                return d;

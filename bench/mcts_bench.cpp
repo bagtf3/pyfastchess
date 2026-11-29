@@ -220,8 +220,8 @@ static void dump(std::ostream& o, MCTSTree& t) {
     const MCTSNode* r = t.root();
     std::snprintf(buf, sizeof buf, "root N=%d nd=%d Q=%.9g W=%.9g pw=%.9g pd=%.9g pl=%.9g "
                   "lo=%d hi=%d ep=%d pm=%u term=%d z=%llu stop=%s\n",
-                  r->visit_count(), r->s->n_done, r->s->Q, r->s->W, r->s->p_win, r->s->p_draw, r->s->p_loss,
-                  r->s->lo, r->s->hi, r->s->end_plies, r->proof_move, r->is_terminal,
+                  r->visit_count(), r->s->n_done(), r->s->Q(), r->s->W(), r->s->p_win(), r->s->p_draw(), r->s->p_loss(),
+                  r->s->lo(), r->s->hi(), r->s->end_plies, r->proof_move, r->is_terminal,
                   static_cast<unsigned long long>(r->zobrist), t.es_stop_reason().c_str());
     o << buf;
     const auto best = t.best();

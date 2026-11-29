@@ -168,9 +168,128 @@ representation and is judged statistically against S2a.
 - A child's creation-time Q (the parent's Q) is written into its entry, as it
   was written into the node.
 
-S2b design item: order the 32 B slot by access, PUCT's reads (N, n_done or
-not_done, the value sums, prior, flags) together, backup's writes together,
-so both touch as few cache lines as possible.
+## S2b: 32 B entry (test layout)
+
+**A test layout, not the production one.** The production slot keeps
+raw_prior in the 32 B and reaches 32 B in S3, when the child link becomes a
+u32 id. S2b still holds an 8 B unique_ptr, so it moves the fields PUCT never
+reads to a cold parallel array to give the 32 B scan a fair speed read.
+
+- `NodeStats` (20 B): W_nt, W_t, D (f32), N (u32), end_plies (i16), not_done
+  (u8), flags (u8: sharp 2 bits, lo 2, hi 2, has_penalty 1). Stored +1 for
+  lo/hi. Derived: n_done = N - not_done, W = W_nt + W_t, Q = W / n_done,
+  p_draw = D, p_win / p_loss = (n_done - D +/- W) / 2.
+- `ChildEntry` (32 B, static_assert): NodeStats | packed_move | prior (f16) |
+  child unique_ptr. Hot: everything PUCT scans.
+- `ChildAux` (cold, parallel to ordered_children in `MCTSNode::aux`):
+  move_idx, raw_prior, penalty count. PUCT reads aux only when has_penalty is
+  set. Expansion fills both arrays; `sort_children()` stable-sorts an index
+  permutation and applies it to both, then relinks; the advance_root erase
+  removes from both.
+- Visits: a descent's add_visit raises N and not_done; a blocked descent's
+  undo lowers both; backup lowers not_done (debug assert it was > 0). Every
+  visit is backed up or undone (a second descent into a pending leaf blocks,
+  since the leaf has no priors yet), so not_done is bounded by the leaves in
+  flight, far under 255.
+- Backup: D += draw; W_t or W_nt += (win - loss); not_done--. No stored Q.
+- q_eff = (W - k D) / n; select_q = (vscale W_nt + W_t - k D) / n; both skip
+  the D term at k == 0. A position with no completed backup reads Q = 0 (it
+  read the parent's Q copied at creation; selection never used it).
+- The contempt latch's completed count is now exactly n_done (it was the
+  float sum p_win + p_draw + p_loss).
+- Penalty: a terminal loss raises the count in the parent's aux (saturating
+  at 255) and sets the hot flag; PUCT subtracts the count and clears the
+  flag at 0.
+
+**Same algorithm, different float rounding** (one running sum of win - loss
+instead of two sums differenced), so S2b is judged against S2a statistically
+on the check run's dumps (same 28425 searches):
+
+- best-move agreement per search
+- root visit distribution: total-variation distance per search
+- root Q: mean absolute and mean signed difference (a bias check)
+
+Speed: S2b collect us/descent vs S1 is the go/no-go for the slot design.
+
+### S2b review fixes
+
+- **Latch:** the code summed the derived p_win() + p_draw() + p_loss() (close
+  to n_done, not exact) while these notes said n_done. Now
+  `r->s->n_done() >= contempt_min_completed`, exact.
+- **not_done cap:** collect_many_leaves stops while the root has
+  kMaxInFlight (255) descents in flight, so the u8 can't wrap. Every node's
+  not_done is at most the root's.
+- **set_sharp** masks to 2 bits.
+- **sort_children** sorts a stack permutation (`uint16_t[256]`, asserted)
+  and applies it in place cycle by cycle: no heap use per sort.
+- Note: calling apply_result on a node no descent visited trips the
+  not_done assert in debug builds (no test or caller does this).
+
+### S2b first check (before the review fixes)
+
+| config | best agree | mean TV | mean abs dQ | mean dQ |
+|---|---|---|---|---|
+| plain | 99.96% | 0.0001 | 2.1e-06 | -2.0e-07 |
+| reuse | 100.00% | 0.0000 | 6.2e-10 | 5.9e-11 |
+| sticky | 100.00% | 0.0000 | 4.1e-10 | 6.3e-11 |
+| sticky_reuse | 100.00% | 0.0000 | 5.8e-10 | -7.9e-11 |
+| contempt | 78.28% | 0.0592 | 3.0e-03 | 1.6e-04 |
+
+Contempt traced to the latch: an S2a build changed only to latch on n_done
+(scratch, not committed) agrees with plain S2a on 79.05% of contempt best
+moves and 100% elsewhere, so one backup of latch timing alone reshuffles
+about a fifth of contempt searches. S2a-with-n_done-latch vs S2b: contempt
+90.84%, mean dQ 7.8e-05; the rest is per-selection rounding of the contempt
+term. Contempt search is chaotic under any perturbation; it has no bias here.
+
+### S2b results after the review fixes (2026-11-29)
+
+1. **check:** PASS on the agreed bar.
+
+| config | vs S2a: best agree | mean TV | mean dQ | vs S2a with n_done latch: best agree | mean dQ |
+|---|---|---|---|---|---|
+| plain | 99.96% | 0.0001 | -2.0e-07 | 99.96% | -2.0e-07 |
+| reuse | 100.00% | 0.0000 | 5.9e-11 | 100.00% | 5.9e-11 |
+| sticky | 100.00% | 0.0000 | 6.3e-11 | 100.00% | 6.3e-11 |
+| sticky_reuse | 100.00% | 0.0000 | -7.9e-11 | 100.00% | -7.9e-11 |
+| contempt (info) | 79.05% | 0.0579 | 7.9e-05 | **100.00%** | -3.7e-12 |
+
+   With the latch matched, contempt agrees on every search: all of its
+   divergence was the production latch's float count, none was S2b's
+   contempt arithmetic.
+2. **pytest:** PASS, 93 passed (post-fix build).
+3. **perf**, S1 and post-fix S2b back to back (median of 3 at 800; 1 rep at
+   3200):
+
+| | S1 800 | S2b 800 | S1 3200 | S2b 3200 |
+|---|---|---|---|---|
+| sizeof(MCTSNode) | 208 | 184 | 208 | 184 |
+| collect us/descent | 2.215 | 2.419 (+9%) | 2.439 | 2.597 (+6%) |
+| leaves/s | 181,631 | 165,945 (-9%) | 163,880 | 150,455 (-8%) |
+| allocs/descent | 2.75 | 3.71 | 2.75 | 3.71 |
+| advance ms/move | 0.116 | 0.164 | 0.520 | 0.788 |
+
+   The in-place sort didn't move allocs: the extra heap allocation per
+   descent is the aux vector, one more per expansion, and its teardown shows
+   in advance. collect includes expansion, so the alloc cost lands there
+   too. S2b's scan speed can't be separated from that alloc in this bench.
+
+### Bar (agreed)
+
+- Pass/fail on the non-contempt configs (plain, reuse, sticky,
+  sticky_reuse), vs S2a: best-move agreement at least 99.5% per config, mean
+  TV at most 0.002, mean signed dQ within 1e-5.
+- Contempt is reported, not gated. Base, S1 and S2a latch contempt when the
+  float sum p_win + p_draw + p_loss crosses contempt_min_completed, which can
+  land a backup off the exact count; S2b latches on the exact n_done. That
+  production looseness, plus per-selection rounding of the contempt term,
+  makes contempt search diverge; live play runs contempt_fight_c = 0.
+- pytest passes.
+
+Cache lines: entries are 32 B, two per 64 B line, so one child costs one
+line for PUCT and backup alike. A parent's children are contiguous, so the
+scan is sequential. Finer ordering inside the entry matters little at this
+size; it matters again if fields are added past 32 B.
 
 ## S2a results (2026-11-29)
 

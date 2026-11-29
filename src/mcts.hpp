@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cassert>
 #include <memory>
 #include <string>
 #include <cstring>
@@ -239,35 +241,46 @@ using CheckInFeatures = std::array<float, NUM_CHECK_IN_FEATURES>;
 
 // A position's search stats, all white-POV. They live in the position's entry
 // in its parent's ordered_children (the tree holds the root's), so selection
-// reads a parent's children from one array. Single-threaded per tree.
+// reads a parent's children from one array. Single-threaded per tree. Only
+// the sums are stored; n_done, W, Q and the WDL means are derived.
 struct NodeStats {
-    int N = 0;        // visits, including in-flight descents
-    int n_done = 0;   // completed backups; unlike N, never counts in-flight
+    float W_nt = 0.0f;     // sum of (win - loss) from network leaves
+    float W_t  = 0.0f;     // sum of (win - loss) from terminal or proven leaves
+    float D    = 0.0f;     // sum of draw probability
+    uint32_t N = 0;        // visits, including in-flight descents
+    int16_t end_plies = 0; // proof length; plies to the game's end
+    uint8_t not_done = 0;  // in-flight descents: visited, not yet backed up
+    // sharp:2 (capture + check of the move into this position), lo:2 and hi:2
+    // (proven bounds, stored +1), penalty:1 (a penalty count is pending)
+    uint8_t flags = (0 << 2) | (2 << 4);
 
-    // WDL accumulators and derived Q
-    float p_win  = 0.0f;
-    float p_draw = 0.0f;
-    float p_loss = 0.0f;
-    // the same win/loss sums split by the evaluated leaf: network (nt) or
-    // terminal (t). Internal: only select_q reads them, to apply vscale.
-    float p_win_nt = 0.0f, p_win_t = 0.0f;
-    float p_loss_nt = 0.0f, p_loss_t = 0.0f;
-    float W = 0.0f;   // cumulative (win-loss)
-    float Q = 0.0f;   // W / n_done, completed-backup mean
+    int n_done() const noexcept { return static_cast<int>(N) - not_done; }
+    float W() const noexcept { return W_nt + W_t; }
+    float Q() const noexcept {
+        const int n = n_done();
+        return n > 0 ? W() / static_cast<float>(n) : 0.0f;
+    }
+    float p_draw() const noexcept { return D; }
+    float p_win() const noexcept { return 0.5f * (static_cast<float>(n_done()) - D + W()); }
+    float p_loss() const noexcept { return 0.5f * (static_cast<float>(n_done()) - D - W()); }
 
-    // selections left that take the penalty: one is added for each terminal
-    // loss backed up through this position
-    int performance_penalty = 0;
-
-    // Proven result bounds (-1/0/+1); proven when lo == hi, with end_plies the
-    // plies to the game's end. Set by backup from children.
-    int8_t lo = -1;
-    int8_t hi = 1;
-    int16_t end_plies = 0;
-    bool is_proven() const noexcept { return lo == hi; }
+    uint8_t sharp() const noexcept { return flags & 3; }
+    void set_sharp(uint8_t v) noexcept { flags = static_cast<uint8_t>((flags & ~3) | (v & 3)); }
+    // Proven result bounds (-1/0/+1); proven when lo == hi
+    int8_t lo() const noexcept { return static_cast<int8_t>(((flags >> 2) & 3) - 1); }
+    int8_t hi() const noexcept { return static_cast<int8_t>(((flags >> 4) & 3) - 1); }
+    void set_bounds(int8_t l, int8_t h) noexcept {
+        flags = static_cast<uint8_t>((flags & ~0x3C) | ((l + 1) << 2) | ((h + 1) << 4));
+    }
+    bool has_penalty() const noexcept { return flags & 0x40; }
+    void set_has_penalty(bool v) noexcept {
+        flags = static_cast<uint8_t>(v ? (flags | 0x40) : (flags & ~0x40));
+    }
+    bool is_proven() const noexcept { return lo() == hi(); }
     WDL proven_wdl() const noexcept {
-        return lo > 0 ? WDL{1.0f, 0.0f, 0.0f}
-             : lo < 0 ? WDL{0.0f, 0.0f, 1.0f} : WDL{0.0f, 1.0f, 0.0f};
+        const int8_t l = lo();
+        return l > 0 ? WDL{1.0f, 0.0f, 0.0f}
+             : l < 0 ? WDL{0.0f, 0.0f, 1.0f} : WDL{0.0f, 1.0f, 0.0f};
     }
 
     // Q with contempt applied: k is the tree's contempt_k(), times the draw
@@ -275,19 +288,30 @@ struct NodeStats {
     // carry no draw mass, so only terminal draws (repetition, stalemate,
     // 50-move) pick up the penalty. k == 0 (contempt off) skips the draw term.
     float q_eff(float k) const noexcept {
-        if (n_done <= 0 || k == 0.0f) return Q;
-        return Q - k * (p_draw / static_cast<float>(n_done));
+        const int n = n_done();
+        if (n <= 0) return 0.0f;
+        const float w = W();
+        if (k == 0.0f) return w / static_cast<float>(n);
+        return (w - k * D) / static_cast<float>(n);
     }
 
     // PUCT's value: network results scaled by vscale, terminal results at
     // full strength, then contempt. Computed per selection, never stored.
     float select_q(float vscale, float k) const noexcept {
-        const float qe = q_eff(k);
-        if (vscale == 1.0f || n_done <= 0) return qe;
-        const float v = (vscale * (p_win_nt - p_loss_nt) + (p_win_t - p_loss_t)) /
-                        static_cast<float>(n_done);
-        return v - (Q - qe);
+        const int n = n_done();
+        if (n <= 0) return 0.0f;
+        const float w = (vscale == 1.0f ? W() : vscale * W_nt + W_t);
+        if (k == 0.0f) return w / static_cast<float>(n);
+        return (w - k * D) / static_cast<float>(n);
     }
+};
+static_assert(sizeof(NodeStats) == 20, "NodeStats packing");
+
+// A child's fields selection never reads, parallel to ordered_children.
+struct ChildAux {
+    uint16_t move_idx = NO_MOVE_IDX;   // policy-space index (1858 domain)
+    f16 raw_prior;                      // raw softmax prior (post softmax, pre fudging)
+    uint8_t penalty = 0;                // selections left that take the penalty
 };
 
 struct MCTSNode {
@@ -381,27 +405,65 @@ struct MCTSNode {
     std::atomic<uint16_t> qmm_force_packed{0};
 
     // --- Priors / children ---
-    // Canonical child entry: the move, its priors, its search stats, and the
-    // optional child subtree. The single source of truth for ordering, the
-    // prior values and the child's stats.
+    // Canonical child entry, 32 B: the child's stats, the move, its fudged
+    // prior and the optional child subtree; everything PUCT scans. The rest of
+    // a child's fields sit at the same index in aux.
     struct ChildEntry {
-        uint16_t move_idx : 11;             // policy-space index (1858 domain)
-        uint16_t sharp : 2;                 // capture + check, 0..2; set by tag_sharp_children
+        NodeStats s;                        // the child's stats, created or not
         uint16_t packed_move = 0;           // chess-space; feeds makeMove with no parsing
         f16 prior;                          // fudged prior (post uniform_eps, floors, clip)
-        f16 raw_prior;                      // raw softmax prior (post softmax, pre fudging)
         std::unique_ptr<MCTSNode> child;    // nullable; lazy-instantiated child
-        NodeStats s;                        // the child's stats, created or not
 
-        ChildEntry() : move_idx(NO_MOVE_IDX), sharp(0) {}
-        ChildEntry(uint16_t idx, uint16_t packed, float p = 0.0f, float rp = 0.0f)
-            : move_idx(idx), sharp(0), packed_move(packed), prior(p), raw_prior(rp) {}
+        ChildEntry() = default;
+        ChildEntry(uint16_t packed, float p) : packed_move(packed), prior(p) {}
     };
+    static_assert(sizeof(ChildEntry) == 32, "ChildEntry packing");
 
     // Points each created child at its entry's stats; after any reorder.
     void relink_children() noexcept {
         for (auto& ce : ordered_children)
             if (ce.child) ce.child->s = &ce.s;
+    }
+
+    // Stable-sorts ordered_children and aux together by less(entry a, entry b),
+    // then relinks.
+    // The permutation is applied in place, cycle by cycle, with no heap use.
+    template <class Less> void sort_children(Less less) {
+        const size_t n = ordered_children.size();
+        assert(n <= 256);   // a position has at most 218 legal moves
+        uint16_t perm[256];
+        for (size_t i = 0; i < n; ++i) perm[i] = static_cast<uint16_t>(i);
+        std::stable_sort(perm, perm + n, [&](uint16_t a, uint16_t b) {
+            return less(ordered_children[a], ordered_children[b]);
+        });
+        // entry j takes the old entry perm[j]
+        bool done[256] = {};
+        for (size_t i = 0; i < n; ++i) {
+            if (done[i] || perm[i] == i) continue;
+            ChildEntry held = std::move(ordered_children[i]);
+            const ChildAux held_aux = aux[i];
+            size_t j = i;
+            while (true) {
+                done[j] = true;
+                const size_t k = perm[j];
+                if (k == i) {
+                    ordered_children[j] = std::move(held);
+                    aux[j] = held_aux;
+                    break;
+                }
+                ordered_children[j] = std::move(ordered_children[k]);
+                aux[j] = aux[k];
+                j = k;
+            }
+        }
+        relink_children();
+    }
+
+    // This node's index in its parent's ordered_children (not for the root).
+    size_t index_in_parent() const noexcept {
+        const auto* base = reinterpret_cast<const char*>(&parent->ordered_children[0].s);
+        return static_cast<size_t>(reinterpret_cast<const char*>(s) - base) /
+               sizeof(ChildEntry);
     }
 
     // Authoritative, ordered list of children.
@@ -410,6 +472,7 @@ struct MCTSNode {
     //   (descending). When priors are absent, expand_with_uniform_priors populates this
     //   in the deterministic order returned by board.legal_moves().
     std::vector<ChildEntry> ordered_children;
+    std::vector<ChildAux> aux;   // parallel to ordered_children
 
     // --- State ---
     uint64_t zobrist = 0;   // computed lazily when the node is first selected
@@ -453,8 +516,13 @@ struct MCTSNode {
     // not yet done.
     SearchContextFeatures search_context_features(const backend::Board& board);
 
-    int visit_count() const noexcept { return s->N; }
-    void add_visit(int delta = 1) noexcept { s->N += delta; }
+    int visit_count() const noexcept { return static_cast<int>(s->N); }
+    // a descent's visit (+1) or a blocked descent giving it back (-1); both
+    // count as in flight until backup
+    void add_visit(int delta = 1) noexcept {
+        s->N += delta;
+        s->not_done = static_cast<uint8_t>(s->not_done + delta);
+    }
 };
 
 // Pops the moves counted in n off b when it goes out of scope.
@@ -496,6 +564,8 @@ public:
     // Raw-cache misses tolerated on an inflight node before it goes back in the
     // queue for a fresh eval instead of being stranded.
     static constexpr int kMaxCacheMisses = 3;
+    // cap on descents in flight at once: the root's not_done is a u8
+    static constexpr int kMaxInFlight = 255;
 
     uint64_t requeued_after_miss = 0;
 
