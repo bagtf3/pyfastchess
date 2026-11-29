@@ -252,7 +252,7 @@ def test_scouted_leaf_is_exact(sticky):
 
 
 def test_mate_tt_persists_across_priors_clear():
-    """MateTT entries survive priors_cache_clear() and answer warm probes in 0 nodes."""
+    """MateTT entries survive priors_cache_clear() and cut warm probe nodes."""
     pf.mate_tt_clear()
     pb = pf.Board(KC6.format(0))
     r1 = pf.mate_scout(pb, plies=3)
@@ -326,7 +326,9 @@ def test_mate_tt_works_when_scout_off():
     # Fresh tree (after clearing priors cache) picks up the proven bound from MateTT.
     pf.priors_cache_clear()
     pf.raw_cache_clear()
+    hits0 = pf.mate_tt_stats()["proof_hits"]
     tree2 = pf.MCTSTree(pb, **params)
     run_search(pb.fen(), params, tree=tree2)
+    assert pf.mate_tt_stats()["proof_hits"] > hits0
     assert tree2.get_scout_stats()["calls"] == 0
     assert tree2.root().lo == tree2.root().hi == 1 and tree2.root().proof_move == "h1h8"

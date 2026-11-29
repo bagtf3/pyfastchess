@@ -5,6 +5,8 @@
 
 namespace {
 
+constexpr int kNone = -1;
+
 struct Scout {
     backend::Board b;
     const ScoutLimits& lim;
@@ -16,7 +18,7 @@ struct Scout {
     std::chrono::steady_clock::time_point deadline;
     bool out = false;        // budget spent: every answer since is "no proof"
     uint16_t mate_move = 0;  // the attacker's first move in a proof
-    uint16_t refuter = 0;    // the defender's first move that escaped
+    uint16_t longest = 0;    // the root defender's move with the longest mate
 
     Scout(const backend::Board& board, const ScoutLimits& l, MateTT* t, uint64_t ws)
         : b(board), lim(l), tt(t), window_sum(ws) {}
@@ -45,9 +47,9 @@ struct Scout {
         return compute_proof_sig(window_sum, static_cast<uint8_t>(b.halfmove_clock()));
     }
 
-    // attacker to move: true when some move mates within `left` plies
-    bool attack(int ply, int left) {
-        if (left < 1) return false;
+    // attacker to move: plies to the mate found within `left`, kNone if none
+    int attack(int ply, int left) {
+        if (left < 1) return kNone;
 
         const int8_t atk_pov = b.white_to_move() ? 1 : -1;
 
@@ -62,22 +64,22 @@ struct Scout {
                         if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
                             tt->note_proof_hit();
                             if (ply == 0) mate_move = e->proof_move;
-                            return true;
+                            return e->end_plies;
                         }
                     } else {
                         // Proven draw or defender win: attacker cannot force mate.
                         tt->note_proof_hit();
-                        return false;
+                        return kNone;
                     }
                 } else if (e->no_atk_plies >= left) {
                     tt->note_disproof_hit();
-                    return false;
+                    return kNone;
                 }
             }
         }
 
         const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
-        if (tom.terminal_value) return false;
+        if (tom.terminal_value) return kNone;
 
         // Move ordering: check+capture, check, capture, everything else.
         // On the last ply (left == 1) only checks can mate.
@@ -101,15 +103,15 @@ struct Scout {
         for (const chess::Movelist* ml : {&check_cap, &checks, &captures, &quiet}) {
             for (const chess::Move m : *ml) {
                 uint64_t prev_ws = 0;
-                if (!push(m, prev_ws)) return false;
-                const bool ok = defend(ply + 1, left - 1);
+                if (!push(m, prev_ws)) return kNone;
+                const int dl = defend(ply + 1, left - 1);
                 pop(prev_ws);
-                if (out) return false;
-                if (ok) {
+                if (out) return kNone;
+                if (dl != kNone) {
                     if (ply == 0) mate_move = m.move();
                     if (tt) tt->store_bounds(key, sig, atk_pov, atk_pov,
-                                             static_cast<int16_t>(left), m.move());
-                    return true;
+                                             static_cast<int16_t>(dl + 1), m.move());
+                    return dl + 1;
                 }
             }
         }
@@ -117,16 +119,17 @@ struct Scout {
             tt->store_disproof(key, sig, /*is_atk=*/true,
                                static_cast<uint8_t>(std::min(left, 255)));
         }
-        return false;
+        return kNone;
     }
 
-    // defender to move: true when every move is mated within `left` plies
-    bool defend(int ply, int left) {
+    // defender to move: plies to the longest mate found when every move is
+    // mated within `left`, kNone if some move escapes
+    int defend(int ply, int left) {
         if (left < 2) {
             // Leaf checkmate test (left == 0): never probe or store in TT.
             const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
             // a nonzero terminal is always the side to move mated
-            return tom.terminal_value && *tom.terminal_value != 0.0f;
+            return tom.terminal_value && *tom.terminal_value != 0.0f ? 0 : kNone;
         }
 
         // Attacker is the opponent of the side to move.
@@ -140,45 +143,50 @@ struct Scout {
             if (const MateTTEntry* e = tt->lookup(key, sig)) {
                 if (e->is_proven()) {
                     if (e->lo == atk_pov) {
-                        if (e->end_plies <= left) {
+                        if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
                             tt->note_proof_hit();
-                            return true;
+                            if (ply == 0) longest = e->proof_move;
+                            return e->end_plies;
                         }
-                    } else if (ply > 0) {
-                        // Proven draw or defender win (at ply == 0 we must set refuter).
+                    } else {
+                        // Proven draw or defender win: defender escapes.
                         tt->note_proof_hit();
-                        return false;
+                        return kNone;
                     }
-                } else if (ply > 0 && e->no_def_plies >= left) {
+                } else if (e->no_def_plies >= left) {
                     tt->note_disproof_hit();
-                    return false;
+                    return kNone;
                 }
             }
         }
 
         const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
         // a nonzero terminal is always the side to move mated
-        if (tom.terminal_value) return *tom.terminal_value != 0.0f;
+        if (tom.terminal_value) return *tom.terminal_value != 0.0f ? 0 : kNone;
+        int worst = 0;
+        uint16_t worst_move = tom.moves[0].move();
         for (const chess::Move m : tom.moves) {
             uint64_t prev_ws = 0;
-            if (!push(m, prev_ws)) return false;
-            const bool ok = attack(ply + 1, left - 1);
+            if (!push(m, prev_ws)) return kNone;
+            const int al = attack(ply + 1, left - 1);
             pop(prev_ws);
-            if (out) return false;
-            if (!ok) {
-                if (ply == 0) refuter = m.move();
+            if (out) return kNone;
+            if (al == kNone) {
                 if (tt) tt->store_disproof(key, sig, /*is_atk=*/false,
                                            static_cast<uint8_t>(std::min(left, 255)));
-                return false;
+                return kNone;
+            }
+            if (al + 1 > worst) {
+                worst = al + 1;
+                worst_move = m.move();
             }
         }
-        // Every legal move is mated within `left` plies.
-        // At ply == 0, mate_scout stores the exact `longest` defence move.
-        if (tt && ply > 0) {
+        if (ply == 0) longest = worst_move;
+        if (tt) {
             tt->store_bounds(key, sig, atk_pov, atk_pov,
-                             static_cast<int16_t>(left), tom.moves[0].move());
+                             static_cast<int16_t>(worst), worst_move);
         }
-        return true;
+        return worst;
     }
 };
 
@@ -200,21 +208,14 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     s.budget = lim.nodes > 0 ? static_cast<uint64_t>(lim.nodes) : UINT64_MAX;
     s.timed = lim.time_us > 0;
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
-    // a loss plays the escape found at d - 2, the longest; at d = 2, any move
-    uint16_t longest = tom.moves[0].move();
     for (int d = 1; d <= lim.plies && !s.out; ++d) {
-        if (d % 2 ? s.attack(0, d) : s.defend(0, d)) {
+        const int len = d % 2 ? s.attack(0, d) : s.defend(0, d);
+        if (len != kNone) {
             r.result = d % 2 ? 1 : -1;
-            r.plies = d;
-            r.move = d % 2 ? s.mate_move : longest;
-            if (tt && d % 2 == 0) {
-                const int8_t atk_pov = b.white_to_move() ? -1 : 1;
-                tt->store_bounds(b.cache_key(tom.rep), s.cur_proof_sig(),
-                                 atk_pov, atk_pov, static_cast<int16_t>(d), r.move);
-            }
+            r.plies = len;
+            r.move = d % 2 ? s.mate_move : s.longest;
             break;
         }
-        if (d % 2 == 0) longest = s.refuter;
     }
     r.nodes = s.nodes;
     r.timed_out = s.out && s.nodes < s.budget;
