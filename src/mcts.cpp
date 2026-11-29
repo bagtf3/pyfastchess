@@ -556,9 +556,10 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
             }
         }
 
-        // No priors yet — hold path visits and stop; caller will break collection
+        // No priors yet: give back the path's visits and stop; the caller
+        // breaks collection
         if (!node->children_have_priors) {
-            queue_blocked_path();
+            undo_blocked_path();
             cc.count_blocked = 1;
             cc.tag = CollectTag::BLOCKED;
             cc.leaf = node;
@@ -578,7 +579,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // Causes seen: every child scoring NaN (NaN comparisons are false, so
         // best_idx never gets set) and push_uci failing in get_or_create_child.
         if (!child) {
-            queue_blocked_path();
+            undo_blocked_path();
             cc.count_blocked = 1;
             cc.tag = CollectTag::BLOCKED;
             cc.leaf = node;
@@ -710,20 +711,10 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     return cc;
 }
 
-// A blocked descent keeps the visits it took; they go on the queue instead of
-// being undone. For the rest of the call every node on the dead path carries an
-// extra visit, so PUCT's u term steers the next descent elsewhere.
-void MCTSTree::queue_blocked_path() {
-    blocked_queue_.insert(blocked_queue_.end(),
-                          last_path_.begin(), last_path_.end());
+// A blocked descent gives back the visits it took on its path.
+void MCTSTree::undo_blocked_path() {
+    for (MCTSNode* n : last_path_) n->add_visit(-1);
     last_path_.clear();
-}
-
-// Give the whole queue back. Must run before anything frees nodes, and before
-// the caller reads visit counts for a move decision.
-void MCTSTree::release_blocked_queue() {
-    for (MCTSNode* n : blocked_queue_) n->add_visit(-1);
-    blocked_queue_.clear();
 }
 
 // Backwards-compatible single collect_one_leaf wrapper (keeps old signature)
@@ -753,12 +744,11 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
 
     uint64_t total_depth = 0;
     uint64_t total_sharp = 0;
+    const ScoutStats scout0 = scout_stats_;
 
     size_t attempts = 0;
     const size_t descent_cap = params_.descent_cap_on_
         ? static_cast<size_t>(params_.tree_descent_cap) : SIZE_MAX;
-
-    if (!blocked_queue_.empty()) release_blocked_queue();  // only if a throw escaped
 
     while ((new_count < n_new) &&
            (n_fastpath == 0 || (cached_count + terminal_count) < n_fastpath) &&
@@ -827,10 +817,6 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
         if (at_check_in && params_.checkin_break) break;
     }
 
-    // Every descent that took visits has finished with them. Release before
-    // returning so the caller never reads a move decision off held counts.
-    release_blocked_queue();
-
     // pack totals into a POD result for pybind return
     CollectResults res;
     res.count_new = new_count;
@@ -848,6 +834,9 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
 
     res.total_depth = total_depth;
     res.total_sharp = total_sharp;
+    res.total_scout = scout_stats_.calls - scout0.calls;
+    res.total_scout_found = scout_stats_.wins + scout_stats_.losses -
+                            scout0.wins - scout0.losses;
 
     return res;
 }
@@ -1641,7 +1630,6 @@ void MCTSTree::filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch
 bool MCTSTree::advance_root(const std::string& mv) {
     std::lock_guard<std::mutex> g(tree_mutex_);
     last_path_.clear();
-    release_blocked_queue();   // raw node pointers do not survive the promotion
     enc_leaf_ = nullptr;
     noise_added_ = false;
     sharp_by_depth_.fill(0);

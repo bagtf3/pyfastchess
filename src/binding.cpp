@@ -855,7 +855,9 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("total_penalty", &CollectResults::total_penalty)
 
           .def_readonly("total_depth", &CollectResults::total_depth)
-          .def_readonly("total_sharp", &CollectResults::total_sharp);
+          .def_readonly("total_sharp", &CollectResults::total_sharp)
+          .def_readonly("total_scout", &CollectResults::total_scout)
+          .def_readonly("total_scout_found", &CollectResults::total_scout_found);
 
 
      py::class_<MCTSForest>(m, "MCTSForest")

@@ -99,3 +99,51 @@ and `... perf gauntlet.txt 1 3200 0 16`.
   allocation or layout effects are possible but were not investigated.
 - Only the history-token encoder is timed. The other encoders, numpy
   conversion and the Python bindings were checked for correctness only.
+
+# Stage 2: leaf tokens written during the descent
+
+Change: 666bea0. Baseline: e04026b (before single-board, with the mate
+scout and the combined cache). Stage 1: bb44121. Date: 2026-11-28.
+
+- `HISTORY_K` = 6 is fixed in C++. When a descent ends at a new NN leaf,
+  its tokens are written on the walk board at the leaf (uint8 per value,
+  widened to int16 at gather), so the gather replays no path.
+- The encoder unmakes up to K - 1 moves from the leaf, past the root into
+  the game history when needed, then pushes them back; the descent's undo
+  then returns to the root.
+- Leaves without a stored row still use the stage-1 replay; in the sweep
+  below every row was stored (3,918,901 stored, 0 replayed).
+
+## Perf
+
+Same setup as stage 1: 800 sims, batch 16, tree_reuse off, 3 interleaved
+rounds of base / stage 1 / stage 2, fake NN excluded.
+
+| metric | base | stage 1 | stage 2 | stage 2 vs base |
+|---|---|---|---|---|
+| tree CPU, s | 8.94 | 7.81 | 7.27 | -19% |
+| collect + encode, us/descent | 3.19 | 2.53 | 2.18 | -32% |
+| encode, us/leaf | 0.79 | 0.96 | 0.056 | -93% |
+| collect, us/descent | 2.52 | 1.73 | 2.13 | -15% |
+| leaves/s | 145k | 166k | 179k | +23% |
+| sizeof(MCTSNode), B | 496 | 224 | 224 | -55% |
+| heap allocs per descent | 10.4 | 2.8 | 2.8 | -73% |
+
+Collect rises from stage 1 because the encode moved into it; collect +
+encode is the fair comparison. Rounds agree within about 1%.
+
+## Correctness
+
+- C++ sweep (`mcts_bench check`), same 22740 searches per build: stage 1,
+  stage 2, and both with MCTS_WALK_CHECK give dumps byte-identical to the
+  baseline. The dump carries an FNV hash of every NN leaf's key and tokens
+  per search, so encoder output is compared without writing the tokens.
+- pytest: the stub eval hashes each leaf's tokens as well as its key, so a
+  wrong encoding changes the search. golden_search.json was regenerated on
+  the baseline; 89 passed on base, stage 1 and stage 2.
+
+## Compromise
+
+- The encoder pushes the moves back to the leaf and the descent's undo then
+  pops to the root, rather than stopping at the root. That is a few extra
+  board moves per leaf; not worth the extra coupling.

@@ -650,7 +650,7 @@ Two supporting changes:
   derived from `prev_states_.size()`, so FEN, fullmove number, and halfmove clock
   are all unaffected by trimming.
 
-### 3.2 Longer term: no board per node at all
+### 3.2 Longer term: no board per node at all — DONE (`bb44121`, `666bea0`; `bench/RESULTS.md`)
 lc0 keeps a single `PositionHistory` and pushes/pops along the descent path,
 storing zero position state in `Node`. That eliminates the board copy, both
 vectors, and ~240 B/node outright.
@@ -877,7 +877,7 @@ worth doing for §6.2, just not as a §1.8 prerequisite.
 | 1c | §6.1, §6.3 guards, then §1.2 packed move | low | **DONE** (`b84de79`, `75c9e43`) — §1.2 is +169% sims/s |
 | 1d | §1.4 compiler flags | low | pending; do last, it breaks determinism baselines |
 | 2 | §3.1 history trim | low | **DONE** (`4925497`) — flat, kept for the bounded cost model |
-| 2b | §3.3 measure teardown, §3.2 no board per node | low / large | pending |
+| 2b | §3.3 measure teardown, §3.2 no board per node | low / large | §3.2 **DONE** (`666bea0`) — tree CPU -19%, leaves/s +23%, nodes -55%; advance_root -47%, §3.3 otherwise pending |
 | 3 | §2.1-2.2 pruning | — | **DONE** (`01f617b`). §2.7 pending, §2.6 obsolete |
 | 3b | §4.2, §4.3 cache correctness | low | **DONE** (`feacdee`) |
 | 4 | §2.4 SoA child arrays | medium | was "the PUCT-loop win"; now a bigger share of a much smaller total |

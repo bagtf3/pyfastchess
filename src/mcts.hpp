@@ -57,6 +57,8 @@ struct CollectResults {
 
     uint64_t total_depth = 0;   // summed leaf depth over non-blocked descents
     uint64_t total_sharp = 0;
+    uint64_t total_scout = 0;         // mate scout calls
+    uint64_t total_scout_found = 0;   // of those, proofs (wins + losses)
 };
 
 // Every search parameter, as (type, name, default). Expanded into the
@@ -740,15 +742,9 @@ private:
     // The ordinary 1-by-1 descent from the root.
     CollectCounts descend_and_resolve(MCTSNode* start);
 
-    // Visits taken by descents that ended BLOCKED, given back at the end of the
-    // collect_many_leaves call rather than on the spot. Releasing immediately
-    // restores the exact N that produced the blocked path, and PUCT is
-    // deterministic, so the next descent walks straight back into the node
-    // still waiting on the NN. Queued, they act as virtual loss for the rest of
-    // the call and selection moves on by itself.
-    std::vector<MCTSNode*> blocked_queue_;
-    void queue_blocked_path();      // queue last_path_ instead of undoing it
-    void release_blocked_queue();   // give the whole queue back
+    // A descent that ends BLOCKED gives back its path's visits; collection
+    // stops on it.
+    void undo_blocked_path();
 
     mutable std::mutex tree_mutex_;
 
