@@ -32,6 +32,7 @@
 
 static std::atomic<long long> heap_live{0}, heap_peak{0}, heap_allocs{0};
 
+#ifndef BENCH_NO_ALLOC_COUNT
 void* operator new(size_t n) {
     void* p = std::malloc(n ? n : 1);
     if (!p) throw std::bad_alloc();
@@ -51,6 +52,7 @@ void operator delete(void* p, size_t) noexcept { operator delete(p); }
 void* operator new[](size_t n) { return operator new(n); }
 void operator delete[](void* p) noexcept { operator delete(p); }
 void operator delete[](void* p, size_t) noexcept { operator delete(p); }
+#endif
 
 struct Game {
     std::string fen;
@@ -113,6 +115,10 @@ struct Timers {
     long long descents = 0, searches = 0, advances = 0, nodes = 0, leaves = 0;
     long long collect_allocs = 0;
     long long freed = 0, freed_nodes = 0;   // heap released by advance_root
+    // tree pools: largest held, peak nodes and entries in one tree, block
+    // allocations, resets and compactions summed over trees
+    size_t pool_max_bytes = 0, pool_peak_bodies = 0, pool_peak_slots = 0;
+    size_t pool_block_allocs = 0, pool_block_frees = 0, pool_resets = 0, pool_compactions = 0;
     long long max_tree_heap = 0, max_nodes = 0;
     size_t max_ws = 0;
 };
@@ -203,7 +209,7 @@ static void run_search(MCTSTree& t, int batch, uint64_t salt, Timers& tm,
 static long long count_nodes(const MCTSNode* n) {
     long long c = 1;
     for (const auto& ce : n->ordered_children)
-        if (ce.child) c += count_nodes(ce.child.get());
+        if (ce.body) c += count_nodes(n->kid(ce));
     return c;
 }
 
@@ -276,11 +282,23 @@ static void run_games(const std::vector<Game>& games, const std::vector<size_t>&
         const Game& g = games[gi];
         std::unique_ptr<MCTSTree> tree;
         int tree_ply = -1;
+        auto harvest = [&]() {
+            if (!tree) return;
+            const TreePools::Stats ps = tree->pool_stats();
+            tm.pool_max_bytes = std::max(tm.pool_max_bytes, ps.bytes());
+            tm.pool_peak_bodies = std::max(tm.pool_peak_bodies, ps.peak_bodies);
+            tm.pool_peak_slots = std::max(tm.pool_peak_slots, ps.peak_slots);
+            tm.pool_block_allocs += ps.body_block_allocs + ps.slot_block_allocs;
+            tm.pool_block_frees += ps.block_frees;
+            tm.pool_resets += ps.resets;
+            tm.pool_compactions += tree->compactions();
+        };
         for (int ply : g.plies) {
             if (ply > static_cast<int>(g.moves.size())) break;
             if (!tree || ply != tree_ply) {
                 backend::Board b(g.fen);
                 for (int i = 0; i < ply; ++i) b.push_uci(g.moves[i]);
+                harvest();
                 tree.reset();
                 tree = std::make_unique<MCTSTree>(b, base);
                 tree_ply = ply;
@@ -318,6 +336,7 @@ static void run_games(const std::vector<Game>& games, const std::vector<size_t>&
             }
             tree_ply = ply + 1;
         }
+        harvest();
     }
 }
 
@@ -416,6 +435,13 @@ static int run(int argc, char** argv) {
                         tm.max_ws / 1048576.0, pmc.PeakWorkingSetSize / 1048576.0,
                         tm.leaves, tm.leaves / wall, tm.descents / wall,
                         1e6 * (tm.collect + tm.encode) / tm.descents);
+            std::printf("pool max_tree_MB=%.2f peak_bodies=%zu peak_slots=%zu "
+                        "block_allocs=%zu block_frees=%zu block_allocs_per_move=%.4f "
+                        "resets=%zu compactions=%zu\n",
+                        tm.pool_max_bytes / 1048576.0, tm.pool_peak_bodies, tm.pool_peak_slots,
+                        tm.pool_block_allocs, tm.pool_block_frees,
+                        double(tm.pool_block_allocs) / std::max(1LL, tm.searches),
+                        tm.pool_resets, tm.pool_compactions);
             std::fflush(stdout);
         }
         std::fprintf(stderr, "sink %d\n", encode_sink);

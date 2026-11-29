@@ -9,6 +9,9 @@
 
 namespace backend {
 
+// Policy-space index (1858 domain) of a packed move, side to move's view.
+uint16_t policy_index(uint16_t packed, bool stm_white);
+
 class Board;
 
 // Fast bitboard-based variant — same output layout as stacked_planes_bytes,

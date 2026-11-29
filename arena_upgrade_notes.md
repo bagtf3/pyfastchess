@@ -317,3 +317,109 @@ size; it matters again if fields are added past 32 B.
    back. Run-to-run noise on this box is about 4% (S1 at 3200 measured
    2.448 earlier, 2.545 here).
 3. **pytest:** PASS, 93 passed.
+
+## S3: arena pools
+
+Production layout: the cold array is gone, and the child link is a u32 id.
+
+- **ChildEntry (32 B):** NodeStats (20) | packed_move | prior (f16) |
+  raw_prior (f16) | penalty (u8) | spare (u8) | body (u32 id, 0 = not
+  created). Everything PUCT and backup touch for a child is in this entry.
+  The has_penalty flag bit is gone (the count is in the entry).
+- **move_idx** is recomputed where it's needed, from (packed move, side to
+  move), by `backend::policy_index`: building priors from NN logits,
+  writing the priors cache, the PV, emulate_nn_result and the Python
+  apply_result path.
+- **TreePools** (one per tree): bodies (MCTSNode) in blocks of 2048, child
+  entries in blocks of 32768 (1 MB). Blocks never move, so pointers into them
+  hold until reset. A body id is (block << 11) | offset; 0 is never handed
+  out. A node's children are one run that never straddles a block. Nothing is
+  freed one at a time.
+- **MCTSNode:** `ordered_children` is a {pointer, count} view of its run;
+  `pool` points at its tree's pools; `kid(entry)` gives the child node. The
+  node is now trivially copyable and destructible (static_asserts):
+  must_visit_packed and qmm_force_packed are plain u16 (S4's atomic drop,
+  pulled forward because compaction copies nodes).
+- **Tree:** `root_` is a raw pointer into the pools; `make_root(b)` builds a
+  fresh root and resets root_stats_.
+- **Fresh root** (advance_root without reuse): pools reset (counters to
+  zero) and trimmed: blocks beyond this cycle's use plus one spare of each
+  are freed, so a 30k-sim validation move gives its memory back on the next
+  move.
+- **Reused root** (tree_reuse, or the mate-lock reuse with the controller
+  off): the old tree stays in the pools, dead. Once the pools hold more than
+  one block of bodies and more than kCompactFactor (4) times the new root's
+  visits, `compact_pools()` copies the live subtree into fresh pools
+  (memcpy nodes and runs, rewrite ids, parent, stats pointers and the pool
+  pointer), remaps the pending and in-flight queues, and swaps the pools in.
+- **make_expanded_node** (tests, controller-feature benches) returns its node
+  with pools of its own.
+- **Bench:** `-DBENCH_COUNT_ALLOC=OFF` drops the global operator new
+  accounting (heap columns read 0) for the fair final S3 vs S1 perf run.
+  Perf prints a pool line per rep: largest pool held by one tree, peak
+  bodies and entries in one tree, block allocations and frees summed over
+  trees, allocations per search, resets, compactions.
+
+Expected: bit-identical to S2b. Every value S3 reads is the one S2b read
+(raw_prior and the penalty count moved into the entry unchanged; move_idx
+recomputes the same index; sorts apply the same permutation; compaction
+copies values). The check compares S3 to S2b byte for byte, reuse configs
+included, which exercise compaction.
+
+### S3 review fixes
+
+1. compact_pools carries the pools' lifetime counters across the swap
+   (`inherit_counters`: peaks, block allocations, frees including the old
+   pools' blocks, resets).
+2. advance_root clears per-move state (last_path_, enc_leaf_, noise_added_,
+   sharp_by_depth_) in `start_new_move_nolock()`, only once the move is
+   known good, so a failed advance_root changes nothing.
+3. compact_pools points the copies at pools_ while copying (fresh's blocks
+   move into pools_ unchanged), dropping the second walk.
+4. new_run returns nullptr for n == 0 and asserts n <= kSlotBlock.
+
+## S3 results (2026-11-29)
+
+1. **check:** PASS. Byte-identical to S2b (28425 searches, 14,685,886 leaf
+   rows, both before and after the review fixes). The reuse configs compact.
+2. **pytest:** PASS, 93 passed (after the review fixes).
+3. **perf**, S1 (rebuilt from an export of c31b6cf with the same harness) vs
+   S3, back to back. Counting off is the fair wall-clock run; counting on
+   shows the heap.
+
+| 800 sims, median of 3 | S1 off | S3 off | S1 on | S3 on |
+|---|---|---|---|---|
+| sizeof(MCTSNode) | 208 | 160 | 208 | 160 |
+| wall s | 6.828 | 6.850 | 7.174 | 7.112 |
+| collect us/descent | 2.135 | 1.925 (-10%) | 2.222 | 1.943 (-13%) |
+| resolve s | 3.10 | 3.63 (+17%) | | |
+| advance s, whole run | 0.197 | 0.004 | | |
+| leaves/s | 190,304 | 189,428 | 181,446 | 182,916 |
+| heap allocs/descent | | | 2.75 | 0.84 |
+
+| 3200 sims, 1 rep | S1 off | S3 off |
+|---|---|---|
+| wall s | 29.30 | 28.97 (-1.1%) |
+| collect us/descent | 2.378 | 2.133 (-10%) |
+| resolve s | 12.77 | 14.81 (+16%) |
+| advance s | 0.898 | 0.008 |
+
+   Pools (no reuse): largest pool one tree held 2.3 MB at 800 sims, 3.6 MB at
+   3200; peak 800 / 3200 bodies and 37k / 148k entries per tree; 0.019 block
+   allocations per search at 800 (0.046 at 3200, with 30 blocks freed by
+   trimming).
+
+   Collect is 10% faster and teardown is gone, but wall is flat: resolve got
+   16-17% slower. That is the move_idx recompute: build_priors and the cache
+   write in apply_result each call policy_index for every child of every
+   resolved leaf (about 90M calls a run), and build_priors heap-allocates a
+   temporary index vector. Proposed (not applied): apply_result reuses the
+   indices it already receives in move_priors, and build_priors keeps its
+   temporary on the stack.
+
+4. **reuse** (tree_reuse on, 800 sims, 1 rep, counting off): S1 wall 6.678,
+   S3 7.233 (+8%). 546 compactions in 1873 moves: dead bodies pass 4x the
+   root's visits within two or three moves at 800 sims. With the review fix
+   the counters include compaction's own blocks: 2490 block allocations
+   (1.31 per search). Proposed (not applied): a higher trigger, such as 16x
+   or an absolute block count. Only non-controller reuse games compact.

@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstddef>
+#include <type_traits>
 #include <memory>
 #include <string>
 #include <cstring>
@@ -251,7 +253,7 @@ struct NodeStats {
     int16_t end_plies = 0; // proof length; plies to the game's end
     uint8_t not_done = 0;  // in-flight descents: visited, not yet backed up
     // sharp:2 (capture + check of the move into this position), lo:2 and hi:2
-    // (proven bounds, stored +1), penalty:1 (a penalty count is pending)
+    // (proven bounds, stored +1), 2 spare
     uint8_t flags = (0 << 2) | (2 << 4);
 
     int n_done() const noexcept { return static_cast<int>(N) - not_done; }
@@ -261,8 +263,8 @@ struct NodeStats {
         return n > 0 ? W() / static_cast<float>(n) : 0.0f;
     }
     float p_draw() const noexcept { return D; }
-    float p_win() const noexcept { return 0.5f * (static_cast<float>(n_done()) - D + W()); }
-    float p_loss() const noexcept { return 0.5f * (static_cast<float>(n_done()) - D - W()); }
+    float p_win() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D + W())); }
+    float p_loss() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D - W())); }
 
     uint8_t sharp() const noexcept { return flags & 3; }
     void set_sharp(uint8_t v) noexcept { flags = static_cast<uint8_t>((flags & ~3) | (v & 3)); }
@@ -271,10 +273,6 @@ struct NodeStats {
     int8_t hi() const noexcept { return static_cast<int8_t>(((flags >> 4) & 3) - 1); }
     void set_bounds(int8_t l, int8_t h) noexcept {
         flags = static_cast<uint8_t>((flags & ~0x3C) | ((l + 1) << 2) | ((h + 1) << 4));
-    }
-    bool has_penalty() const noexcept { return flags & 0x40; }
-    void set_has_penalty(bool v) noexcept {
-        flags = static_cast<uint8_t>(v ? (flags | 0x40) : (flags & ~0x40));
     }
     bool is_proven() const noexcept { return lo() == hi(); }
     WDL proven_wdl() const noexcept {
@@ -307,12 +305,7 @@ struct NodeStats {
 };
 static_assert(sizeof(NodeStats) == 20, "NodeStats packing");
 
-// A child's fields selection never reads, parallel to ordered_children.
-struct ChildAux {
-    uint16_t move_idx = NO_MOVE_IDX;   // policy-space index (1858 domain)
-    f16 raw_prior;                      // raw softmax prior (post softmax, pre fudging)
-    uint8_t penalty = 0;                // selections left that take the penalty
-};
+struct TreePools;
 
 struct MCTSNode {
 
@@ -383,50 +376,65 @@ struct MCTSNode {
     int proven_child() const noexcept;
     bool scouted = false;   // the mate scout has run on this position
 
-    // Must-visit move as a packed chess::Move; 0 = none. One atomic word, so
-    // the old write-in-progress state machine and its spin loop are gone.
-    std::atomic<uint16_t> must_visit_packed{0};
+    // Must-visit move as a packed chess::Move; 0 = none.
+    uint16_t must_visit_packed = 0;
 
-    // First writer wins, matching the old CAS-from-empty behaviour.
+    // First writer wins.
     void set_must_visit_packed(uint16_t packed) noexcept {
-        uint16_t expected = 0;
-        must_visit_packed.compare_exchange_strong(
-            expected, packed, std::memory_order_acq_rel, std::memory_order_relaxed);
+        if (!must_visit_packed) must_visit_packed = packed;
     }
 
     // Consumes it: returns false and leaves 0 behind if there was nothing set.
     bool take_must_visit_packed(uint16_t& out) noexcept {
-        out = must_visit_packed.exchange(0, std::memory_order_acq_rel);
+        out = must_visit_packed;
+        must_visit_packed = 0;
         return out != 0;
     }
 
     // Qmm new-best force, a separate slot so the mate must-visit can always
     // win. Newest leader replaces a pending one.
-    std::atomic<uint16_t> qmm_force_packed{0};
+    uint16_t qmm_force_packed = 0;
 
     // --- Priors / children ---
-    // Canonical child entry, 32 B: the child's stats, the move, its fudged
-    // prior and the optional child subtree; everything PUCT scans. The rest of
-    // a child's fields sit at the same index in aux.
+    // Canonical child entry, 32 B: the child's stats, the move, its priors and
+    // the child's body id; everything PUCT scans in one array.
     struct ChildEntry {
-        NodeStats s;                        // the child's stats, created or not
-        uint16_t packed_move = 0;           // chess-space; feeds makeMove with no parsing
-        f16 prior;                          // fudged prior (post uniform_eps, floors, clip)
-        std::unique_ptr<MCTSNode> child;    // nullable; lazy-instantiated child
-
-        ChildEntry() = default;
-        ChildEntry(uint16_t packed, float p) : packed_move(packed), prior(p) {}
+        NodeStats s;                // the child's stats, created or not
+        uint16_t packed_move = 0;   // chess-space; feeds makeMove with no parsing
+        f16 prior;                  // fudged prior (post uniform_eps, floors, clip)
+        f16 raw_prior;              // raw softmax prior (post softmax, pre fudging)
+        uint8_t penalty = 0;        // selections left that take the penalty
+        uint8_t spare = 0;
+        uint32_t body = 0;          // the child's id in the tree's pools; 0 = not created
     };
     static_assert(sizeof(ChildEntry) == 32, "ChildEntry packing");
 
-    // Points each created child at its entry's stats; after any reorder.
-    void relink_children() noexcept {
-        for (auto& ce : ordered_children)
-            if (ce.child) ce.child->s = &ce.s;
-    }
+    // A node's children: one contiguous run in its tree's slot pool.
+    struct Children {
+        ChildEntry* p = nullptr;
+        uint16_t n = 0;
+        ChildEntry* begin() const noexcept { return p; }
+        ChildEntry* end() const noexcept { return p + n; }
+        size_t size() const noexcept { return n; }
+        bool empty() const noexcept { return n == 0; }
+        ChildEntry& operator[](size_t i) const noexcept { return p[i]; }
+    };
 
-    // Stable-sorts ordered_children and aux together by less(entry a, entry b),
-    // then relinks.
+    // Authoritative, ordered list of children.
+    // - Entries may have body == 0 (lazy creation).
+    // - Order is significant: when priors are present, entries are sorted by prior
+    //   (descending). When priors are absent, expand_with_uniform_priors populates this
+    //   in the deterministic order returned by board.legal_moves().
+    Children ordered_children;
+    TreePools* pool = nullptr;   // the pools this node and its children live in
+
+    // The child behind an entry; nullptr when not created.
+    MCTSNode* kid(const ChildEntry& ce) const noexcept;
+
+    // Points each created child at its entry's stats; after any reorder.
+    void relink_children() noexcept;
+
+    // Stable-sorts ordered_children by less(entry a, entry b), then relinks.
     // The permutation is applied in place, cycle by cycle, with no heap use.
     template <class Less> void sort_children(Less less) {
         const size_t n = ordered_children.size();
@@ -440,39 +448,26 @@ struct MCTSNode {
         bool done[256] = {};
         for (size_t i = 0; i < n; ++i) {
             if (done[i] || perm[i] == i) continue;
-            ChildEntry held = std::move(ordered_children[i]);
-            const ChildAux held_aux = aux[i];
+            const ChildEntry held = ordered_children[i];
             size_t j = i;
             while (true) {
                 done[j] = true;
                 const size_t k = perm[j];
                 if (k == i) {
-                    ordered_children[j] = std::move(held);
-                    aux[j] = held_aux;
+                    ordered_children[j] = held;
                     break;
                 }
-                ordered_children[j] = std::move(ordered_children[k]);
-                aux[j] = aux[k];
+                ordered_children[j] = ordered_children[k];
                 j = k;
             }
         }
         relink_children();
     }
 
-    // This node's index in its parent's ordered_children (not for the root).
-    size_t index_in_parent() const noexcept {
-        const auto* base = reinterpret_cast<const char*>(&parent->ordered_children[0].s);
-        return static_cast<size_t>(reinterpret_cast<const char*>(s) - base) /
-               sizeof(ChildEntry);
+    // This node's entry in its parent's ordered_children (not for the root).
+    ChildEntry& entry_in_parent() const noexcept {
+        return *reinterpret_cast<ChildEntry*>(s);
     }
-
-    // Authoritative, ordered list of children.
-    // - Entries may have child == nullptr (lazy creation).
-    // - Order is significant: when priors are present, entries should be sorted by prior
-    //   (descending). When priors are absent, expand_with_uniform_priors populates this
-    //   in the deterministic order returned by board.legal_moves().
-    std::vector<ChildEntry> ordered_children;
-    std::vector<ChildAux> aux;   // parallel to ordered_children
 
     // --- State ---
     uint64_t zobrist = 0;   // computed lazily when the node is first selected
@@ -486,12 +481,6 @@ struct MCTSNode {
     int boosted_N = 0;       // visits to this node that the parent's sharp boost decided
     uint32_t queued_epoch = 0;
 
-    // Disallow copying (because we hold unique_ptr children)
-    MCTSNode(const MCTSNode&) = delete;
-    MCTSNode& operator=(const MCTSNode&) = delete;
-    // Allow moves (default is fine)
-    MCTSNode(MCTSNode&&) noexcept = default;
-    MCTSNode& operator=(MCTSNode&&) noexcept = default;
 
     // Constructors. b is this node's position; a child also takes its
     // parent's position hash. A node without a parent keeps a copy of b.
@@ -503,9 +492,10 @@ struct MCTSNode {
 
     // Pick best child by PUCT; lazily instantiate if missing; return child ptr.
     // walk holds this node's position; a returned child's move is pushed on it.
-    // k is the tree's contempt_k().
+    // k is the tree's contempt_k(). pick_kind: 0=normal, 1=boosted, 2=forced.
     MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, float k,
-                                    CollectCounts* cc, backend::Board& walk);
+                                    CollectCounts* cc, backend::Board& walk,
+                                    uint8_t* pick_kind = nullptr);
 
     // Fill ordered_children[].sharp from b, this node's position. Runs once
     // per node, the first time it enters the sharp window.
@@ -524,6 +514,65 @@ struct MCTSNode {
         s->not_done = static_cast<uint8_t>(s->not_done + delta);
     }
 };
+
+static_assert(std::is_trivially_destructible_v<MCTSNode>, "pool nodes are never destroyed");
+static_assert(std::is_trivially_copyable_v<MCTSNode>, "compaction copies nodes");
+static_assert(offsetof(MCTSNode::ChildEntry, s) == 0, "entry_in_parent");
+
+// A tree's storage: nodes ("bodies") and child entries ("slots") in fixed
+// blocks that never move, so pointers into them hold until reset(). A body id
+// is (block << kBodyShift) | offset; 0 is never handed out. A node's children
+// are one run of slots that never straddles a block. Nothing is freed one at
+// a time: reset() makes everything free again and trims blocks beyond what
+// the last cycle used plus one spare.
+struct TreePools {
+    using ChildEntry = MCTSNode::ChildEntry;
+    static constexpr uint32_t kBodyShift = 11;
+    static constexpr uint32_t kBodyBlock = 1u << kBodyShift;
+    static constexpr uint32_t kSlotBlock = 32768;
+
+    MCTSNode* body(uint32_t id) const noexcept {
+        return reinterpret_cast<MCTSNode*>(body_blocks_[id >> kBodyShift].get()) +
+               (id & (kBodyBlock - 1));
+    }
+    // An id for a node the caller constructs in place at body(id).
+    uint32_t new_body();
+    // n consecutive slots, default-initialised.
+    ChildEntry* new_run(size_t n);
+    void reset();
+    // Carries old's lifetime counters (peaks, block allocations and frees,
+    // resets) into these pools, which are about to replace old.
+    void inherit_counters(const TreePools& old) noexcept;
+
+    // Usage, for tuning block sizes: in use now, blocks held, peaks since the
+    // tree was built, and block allocations and frees over its life.
+    struct Stats {
+        size_t bodies_used = 0, slots_used = 0;
+        size_t body_blocks = 0, slot_blocks = 0;
+        size_t peak_bodies = 0, peak_slots = 0;
+        size_t body_block_allocs = 0, slot_block_allocs = 0, block_frees = 0;
+        size_t resets = 0;
+        size_t bytes() const noexcept {
+            return body_blocks * kBodyBlock * sizeof(MCTSNode) +
+                   slot_blocks * kSlotBlock * sizeof(ChildEntry);
+        }
+    };
+    Stats stats() const noexcept;
+    size_t bodies_used() const noexcept { return next_body_ - 1; }
+
+private:
+    struct alignas(MCTSNode) BodyRaw { unsigned char b[sizeof(MCTSNode)]; };
+    std::vector<std::unique_ptr<BodyRaw[]>> body_blocks_;
+    std::vector<std::unique_ptr<ChildEntry[]>> slot_blocks_;
+    uint32_t next_body_ = 1;
+    size_t slot_block_ = 0, slot_off_ = 0, slots_used_ = 0;
+    size_t peak_bodies_ = 0, peak_slots_ = 0;
+    size_t body_block_allocs_ = 0, slot_block_allocs_ = 0, block_frees_ = 0, resets_ = 0;
+};
+
+inline MCTSNode* MCTSNode::kid(const ChildEntry& ce) const noexcept {
+    return ce.body ? pool->body(ce.body) : nullptr;
+}
 
 // Pops the moves counted in n off b when it goes out of scope.
 struct WalkUndo {
@@ -566,6 +615,9 @@ public:
     static constexpr int kMaxCacheMisses = 3;
     // cap on descents in flight at once: the root's not_done is a u8
     static constexpr int kMaxInFlight = 255;
+    // a reused tree is compacted once its pools hold this many times more
+    // nodes than its root has visits
+    static constexpr int kCompactFactor = 16;
 
     uint64_t requeued_after_miss = 0;
 
@@ -592,8 +644,10 @@ public:
     std::pair<std::string, const MCTSNode*> best() const;
 
     // Accessors
-    MCTSNode* root() { return root_.get(); }
-    const MCTSNode* root() const { return root_.get(); }
+    MCTSNode* root() { return root_; }
+    const MCTSNode* root() const { return root_; }
+    TreePools::Stats pool_stats() const { return pools_.stats(); }
+    size_t compactions() const { return compactions_; }
     const backend::Board& root_board() const { return root_board_; }
     // the contempt factor q_eff and select_q take: zero until latched
     float contempt_k() const {
@@ -697,9 +751,18 @@ public:
 
 
 private:
-    std::unique_ptr<MCTSNode> root_;
+    TreePools pools_;           // every node and child entry of this tree
+    MCTSNode* root_ = nullptr;  // in pools_
+    // A fresh root at b in pools_, with stats reset.
+    void make_root(const backend::Board& b);
+    void start_new_move_nolock();
+    // Copies the subtree under root_ into fresh pools, so a reused tree drops
+    // the dead nodes of the moves it left behind.
+    void compact_pools();
+    size_t compactions_ = 0;
     SearchParams params_;
     std::vector<MCTSNode*> last_path_;
+    std::vector<uint8_t> last_path_kind_;   // parallel to last_path_: 0=normal, 1=boosted, 2=forced
     backend::Board root_board_;   // the root's position
     NodeStats root_stats_;        // the root's stats (it has no parent entry)
     // The root's position plus the moves of the descent in progress; back at
@@ -847,7 +910,7 @@ template <class F> void MCTSTree::with_board(const MCTSNode* n, F&& fn) {
     walk_moves_.clear();
     const MCTSNode* cur = n;
     for (; cur && cur->parent; cur = cur->parent) walk_moves_.push_back(cur->packed_from_parent);
-    if (cur != root_.get()) throw std::runtime_error("with_board: node is not in this tree");
+    if (cur != root_) throw std::runtime_error("with_board: node is not in this tree");
     WalkUndo undo{walk_};
     for (size_t i = walk_moves_.size(); i-- > 0;) {
         walk_.push_packed(walk_moves_[i]);
@@ -857,8 +920,13 @@ template <class F> void MCTSTree::with_board(const MCTSNode* n, F&& fn) {
 }
 
 // A node expanded the way a search root holds it: one child per
-// (packed move, raw prior) pair and the NN WDL. For tests and benchmarks.
-std::unique_ptr<MCTSNode> make_expanded_node(
+// (packed move, raw prior) pair and the NN WDL, in pools of its own. For
+// tests and benchmarks.
+struct ExpandedNode {
+    std::unique_ptr<TreePools> pools;
+    MCTSNode* node = nullptr;
+};
+ExpandedNode make_expanded_node(
     const backend::Board& b, const WDL& wdl_white_pov,
     const std::vector<std::pair<uint16_t, float>>& raw_priors);
 

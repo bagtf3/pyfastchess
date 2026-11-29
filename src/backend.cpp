@@ -686,6 +686,10 @@ static uint16_t policy_idx_for_move(const chess::Move& mv, bool stm_white) {
     return kRemap[move_to_flat_slot(from_slot, to_slot, promo)];
 }
 
+uint16_t policy_index(uint16_t packed, bool stm_white) {
+    return policy_idx_for_move(chess::Move(packed), stm_white);
+}
+
 std::vector<std::pair<std::string, uint16_t>>
 Board::pairs_from_moves(const chess::Movelist& ml) const {
     std::vector<std::pair<std::string, uint16_t>> out;

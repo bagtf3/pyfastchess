@@ -673,12 +673,8 @@ PYBIND11_MODULE(_core, m) {
                     const backend::Board nb = t.board_at(node);
                     for (const auto& p : move_priors) {
                         const uint16_t packed = nb.packed_from_uci(p.first);
-                        uint16_t midx = NO_MOVE_IDX;
-                        for (size_t i = 0; i < node->ordered_children.size(); ++i)
-                            if (node->ordered_children[i].packed_move == packed) {
-                                midx = node->aux[i].move_idx;
-                                break;
-                            }
+                        const uint16_t midx =
+                            backend::policy_index(packed, node->get_stm_pov() > 0.0f);
                         entries.push_back({packed, midx, p.second, 0.0f});
                     }
                     t.apply_result(node, entries, wdl, cache);
@@ -769,9 +765,9 @@ PYBIND11_MODULE(_core, m) {
                const float k = t.contempt_k();
                d["root"] = r->select_q(vs, k);
                for (const auto& ce : r->ordered_children)
-                    if (ce.child && ce.child->s->n_done() > 0)
+                    if (ce.body && ce.s.n_done() > 0)
                          d[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
-                              ce.child->select_q(vs, k);
+                              ce.s.select_q(vs, k);
                return d;
           }, "PUCT's value term (white-POV, vscale and contempt applied) for the root "
              "and each root child with a completed backup. Read-only; for checks.")
@@ -1081,7 +1077,7 @@ PYBIND11_MODULE(_core, m) {
                for (const auto& [uci, p] : raw_priors)
                     priors.emplace_back(b.packed_from_uci(uci), p);
                const WDL wdl{wdl_white_pov[0], wdl_white_pov[1], wdl_white_pov[2]};
-               return float_array(make_expanded_node(b, wdl, priors)->search_context_features(b));
+               return float_array(make_expanded_node(b, wdl, priors).node->search_context_features(b));
           }, py::arg("board"), py::arg("wdl_white_pov"), py::arg("raw_priors"),
              "search_context_features of a root expanded with these {uci: raw prior}.");
 
