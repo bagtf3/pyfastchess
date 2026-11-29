@@ -42,7 +42,8 @@ Single-threaded per tree: atomics are dropped.
 |---|---|---|
 | S1 | Q_eff computed at read time; contempt tree walk removed | bit-identical search |
 | S1b | contempt_k() live from the root's stats; latch state removed | identical at contempt_fight_c = 0; a fight_c > 0 test shows the change |
-| S2 | child stats moved into 32 B slots (vector + pointers kept) | bit-identical |
+| S2a | child stats moved verbatim into the child entry (fat slot), k == 0 skip | bit-identical to S1 |
+| S2b | slot shrunk to 32 B (W_nt, W_t, D, not_done), cache-line layout | statistical, bar agreed first |
 | S3 | arena pools, u32 ids | bit-identical |
 | S4 | drop atomics; must_visit cut if dead under sticky_bounds | identical or explained |
 
@@ -124,3 +125,76 @@ applied to the base copy, so both builds run identical harness code.
 
 sizeof(MCTSNode) = 208 is now measured, matching the layout estimate (224
 before the root-only fields left the node).
+
+## S2 split
+
+The 32 B slot stores different sums from today (W_nt as one running sum of
+win - loss instead of p_win_nt - p_loss_nt from two sums; Q from W_nt + W_t;
+the latch's completed count from n_done). Same algorithm, but float rounding
+differs, so the leaf hash can't be checked against S1. S2 is split:
+S2a moves the existing fields verbatim and is hash-checked; S2b changes the
+representation and is judged statistically against S2a.
+
+## S2a: child stats in the child entry
+
+- New `NodeStats` (mcts.hpp): N, n_done, p_win/p_draw/p_loss, the four nt/t
+  sums, W, Q, performance_penalty, lo, hi, end_plies, plus is_proven,
+  proven_wdl, q_eff and select_q. All moved verbatim from MCTSNode; none
+  duplicated.
+- `ChildEntry` gains `NodeStats s` (the child's stats, whether or not the
+  child node exists). The tree holds `root_stats_` for the root.
+- `MCTSNode` loses those fields and gains `NodeStats* s`, pointing at its
+  entry's stats (or root_stats_). visit_count, add_visit, is_proven,
+  proven_wdl, q_eff and select_q forward to it. S3 replaces the pointer with
+  ids.
+- Keeping `s` valid: `relink_children()` repoints every created child after
+  each reorder: the prior sort in apply_result, the root-noise sort, the
+  visit resort, and the erase in advance_root reuse. Expansion clears the
+  list before any child exists. advance_root copies the chosen entry's stats
+  into root_stats_ (reuse) or resets them (fresh root).
+- PUCT reads each child's N, n_done, select_q, bounds and penalty from the
+  entry; it no longer follows the child pointer to score a child.
+- update_bounds reads children's bounds from entries, gated on the child
+  existing exactly as before (a missing child counts as unbounded). Its
+  local `s` (stm sign) is renamed `sgn`.
+- N and performance_penalty are plain ints: the tree is single-threaded and
+  std::atomic can't live in a vector entry (entries move). This pulls S4's
+  atomic drop forward for these two fields; must_visit and qmm_force stay
+  atomic on the node for now.
+- q_eff skips the draw term when k == 0 (contempt off). Bit-identical:
+  Q - (+/-0 * x) == Q for finite x.
+- ChildEntry is no longer 16 B (its static_assert is removed); S2b sets the
+  32 B layout.
+- A child's creation-time Q (the parent's Q) is written into its entry, as it
+  was written into the node.
+
+S2b design item: order the 32 B slot by access, PUCT's reads (N, n_done or
+not_done, the value sums, prior, flags) together, backup's writes together,
+so both touch as few cache lines as possible.
+
+## S2a results (2026-11-29)
+
+1. **check:** PASS. `chk_s2a.bin` is byte-identical to `chk_s1.bin`
+   (28425 searches, 14,685,152 leaf rows, contempt config included).
+2. **perf** (median of 3 reps at 800 sims; 1 rep at 3200; S1 rerun back to
+   back for a fair pair):
+
+| | S1 800 | S2a 800 | S1 3200 | S2a 3200 |
+|---|---|---|---|---|
+| sizeof(MCTSNode) | 208 | 160 | 208 | 160 |
+| collect us/descent | 2.205 | 2.376 (+7.8%) | 2.545 | 2.783 (+9.4%) |
+| leaves/s | 181,743 | 167,340 (-7.9%) | 157,263 | 139,388 (-11.4%) |
+| advance ms/move | 0.117 | 0.133 | 0.563 | 0.780 |
+| peak heap MB | 769.7 | 771.1 | 790.9 | 797.7 |
+
+   S2a is slower, as expected for the fat entry. ChildEntry grows from 16 to
+   72 B (NodeStats is 56 B), and PUCT scans an entry for every child in the
+   cap, visited or not. Before, an unvisited child cost 16 B and only visited
+   ones paid the pointer chase; now every child costs 72 B. Expansion also
+   zero-fills 72 B per legal move, and teardown frees larger vectors
+   (advance up). Heap is flat: nodes are 48 B smaller, entries 56 B larger.
+   This stage proves the move is correct, not that it is fast; S2b's 32 B
+   slot (and its cache-line ordering) is where the speed is meant to come
+   back. Run-to-run noise on this box is about 4% (S1 at 3200 measured
+   2.448 earlier, 2.545 here).
+3. **pytest:** PASS, 93 passed.
