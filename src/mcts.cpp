@@ -79,7 +79,7 @@ void MCTSNode::update_visit_share(int current_visit, bool with_visit) {
     }
 }
 
-MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
+MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, float k,
                                           CollectCounts* cc, backend::Board& walk)
 {
     if (ordered_children.empty()) return nullptr;
@@ -96,9 +96,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
         // which already counts repetitions
         auto up = std::make_unique<MCTSNode>(walk, this, ce.packed_move,
                                              p.recent_visits_span, parent_hash);
-        const float fpu_adj = p.fpu_reduction * this->get_stm_pov();
-        up->Q     = this->Q;
-        up->Q_eff = this->Q_eff - fpu_adj;
+        up->Q = this->Q;
 
         ch = up.get();
         ce.child = std::move(up);
@@ -144,7 +142,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
     const float parentN = static_cast<float>(parent_vis);
     const float u_scale = p.c_puct * std::sqrt(parentN);
     const float pov_sign = this->get_stm_pov();
-    const float parent_q = pov_sign * this->select_q(vscale);
+    const float parent_q = pov_sign * this->select_q(vscale, k);
 
     const bool sharp_on = p.sharp_on_ &&
                           parent_vis >= p.sharp_lo && parent_vis <= p.sharp_hi;
@@ -228,7 +226,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale,
         ++cc->count_puct;
 
         const float prior = ce.prior;
-        const float q = (ch && ch->n_done > 0) ? (pov_sign * ch->select_q(vscale))
+        const float q = (ch && ch->n_done > 0) ? (pov_sign * ch->select_q(vscale, k))
             : (parent_q - p.fpu_reduction);
         const float u = u_scale * prior / (1.0f + n);
         float score = q + u;
@@ -489,10 +487,7 @@ void MCTSTree::apply_params(const SearchParams& p) {
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
     qdelta_d_ = 1.0f - qdelta_a_;
 
-    if (contempt_changed && root_) {
-        latch_contempt_nolock();
-        refresh_contempt_nolock();
-    }
+    if (contempt_changed && root_) latch_contempt_nolock();
 
     // A raised sims_max resumes a search that stopped "full"
     const int root_n = root_ ? root_->visit_count() : 0;
@@ -513,6 +508,7 @@ CollectCounts MCTSTree::collect_one_leaf_tagged() {
 CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     CollectCounts cc;              // per-descent counters (starts zero)
     const float vscale = active_vscale();
+    const float k = contempt_k();
 
     last_path_.clear();
     if (last_path_.capacity() < 64) last_path_.reserve(64);
@@ -554,7 +550,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
         // pass &cc so select_child_lazy_ptr increments count_puct
         const uint32_t sharp_before = cc.count_sharp;
-        MCTSNode* child = node->select_child_lazy_ptr(params_, vscale, &cc, walk_);
+        MCTSNode* child = node->select_child_lazy_ptr(params_, vscale, k, &cc, walk_);
         if (cc.count_sharp != sharp_before)
             ++sharp_by_depth_[std::min(last_path_.size() - 1, kSharpDepths - 1)];
 
@@ -1008,9 +1004,7 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
             if (old_owner && n->Qmm_best_packed != old_owner) on_qmm_new_best(n);
         }
 
-        if (n == root_.get() && !contempt_latched_ && latch_contempt_nolock())
-            refresh_contempt_nolock();
-        n->Q_eff = contempt_q_eff(n);
+        if (n == root_.get() && !contempt_latched_) latch_contempt_nolock();
 
         MCTSNode* p = n->parent;
         if (!p) continue;  // root: skip parent-dependent updates
@@ -1191,7 +1185,7 @@ void MCTSTree::maybe_resort_by_visits(MCTSNode* node) {
 }
 
 // A promoted subtree carries N, W and Q -- those are maintained at every depth
-// because PUCT needs Q_eff -- but no EMA history, since Qema, Qdelta_sign and
+// because PUCT needs them -- but no EMA history, since Qema, Qdelta_sign and
 // visit_share only accumulate at root+1. Seed them at their natural priors so
 // RSC does not read zeros on the first look after an advance. Qema starts at
 // the current mean, Qdelta_sign has no trend to report yet, and visit_share
@@ -1222,15 +1216,6 @@ void MCTSTree::add_root_dirichlet_noise(float eps, float alpha) {
     noise_added_ = true;
 }
 
-float MCTSTree::contempt_q_eff(const MCTSNode* n) const {
-    const int completed = n->n_done;
-    // terminals included: decisive ones carry no draw mass, so only terminal
-    // draws (repetition, stalemate, 50-move) pick up the penalty
-    if (completed <= 0) return n->Q;
-    const float pd = n->p_draw / static_cast<float>(completed);
-    return n->Q - contempt_dir_ * params_.contempt_fight_c * contempt_t_ * pd;
-}
-
 // Reads the root's Q once enough results have landed and holds the decision
 // until the root moves. Until then direction and strength stay zero, so
 // selection is neutral, and backprop retries on each root update. Completed
@@ -1255,20 +1240,6 @@ bool MCTSTree::latch_contempt_nolock() {
     return true;
 }
 
-// Restamps every visited node's Q_eff with the current decision, so a reused
-// subtree or a settings change does not keep a stale bias.
-void MCTSTree::refresh_contempt_nolock() {
-    MCTSNode* r = root_.get();
-    if (!r) return;
-    std::vector<MCTSNode*> stack{r};
-    while (!stack.empty()) {
-        MCTSNode* n = stack.back();
-        stack.pop_back();
-        if (n->visit_count() > 0) n->Q_eff = contempt_q_eff(n);
-        for (auto& ce : n->ordered_children)
-            if (ce.child) stack.push_back(ce.child.get());
-    }
-}
 
 
 std::vector<MCTSNode*> MCTSTree::pop_pending_to_inflight() {
@@ -1644,7 +1615,6 @@ bool MCTSTree::advance_root(const std::string& mv) {
 
             root_ = std::move(new_root);
             latch_contempt_nolock();
-            refresh_contempt_nolock();
 
             // promoted children were depth-2 and carry no EMA history
             seed_new_root_plus_one();
@@ -1761,7 +1731,7 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
             if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm)) qmm_cand(ch, 1, cd.Qmm);
             cd.forced_N = ch->forced_N;
             cd.n_done = ch->n_done;
-            cd.Q_eff = ch->Q_eff;
+            cd.Q_eff = ch->q_eff(contempt_k());
             cd.lo = ch->lo;
             cd.hi = ch->hi;
             cd.end_plies = ch->end_plies;

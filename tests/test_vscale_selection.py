@@ -38,7 +38,7 @@ def search(fen, vscale, **over):
 def stored(tree):
     """Every stored statistic the bindings expose for the root and its children."""
     r = tree.root()
-    out = {"root": (r.N, r.n_done, r.p_win, r.p_draw, r.p_loss, r.W, r.Q, r.Q_eff)}
+    out = {"root": (r.N, r.n_done, r.p_win, r.p_draw, r.p_loss, r.W, r.Q, tree.q_eff(r))}
     for cd in tree.root_child_details():
         out[cd.uci] = (cd.N, cd.n_done, cd.win, cd.draw, cd.loss, cd.Q, cd.Q_eff, cd.Qema,
                        cd.Qdelta_sign, cd.Qmm, cd.visit_share)
@@ -148,7 +148,7 @@ def test_exports_and_controller_inputs_are_raw():
     tree = search(MID_FEN, 0.5)
     r = tree.root()
     assert r.Q == pytest.approx((r.p_win - r.p_loss) / r.n_done, abs=TOL)
-    assert r.Q_eff == pytest.approx(r.Q, abs=TOL)
+    assert tree.q_eff(r) == pytest.approx(r.Q, abs=TOL)
     details = tree.root_child_details()
     for cd in details:
         if cd.n_done:

@@ -265,16 +265,25 @@ struct MCTSNode {
     float p_loss_nt = 0.0f, p_loss_t = 0.0f;
     float W      = 0.0f;      // cumulative (win-loss)
     float Q      = 0.0f;      // W / n_done, completed-backup mean; N includes pending descents
-    float Q_eff  = 0.0f;      // Q with contempt applied (white-POV)
+
+    // Q with contempt applied (white-POV): k is the tree's contempt_k(), times
+    // the draw share. Computed when read, never stored. Terminals count:
+    // decisive ones carry no draw mass, so only terminal draws (repetition,
+    // stalemate, 50-move) pick up the penalty.
+    float q_eff(float k) const noexcept {
+        if (n_done <= 0) return Q;
+        return Q - k * (p_draw / static_cast<float>(n_done));
+    }
 
     // PUCT's value for this node (white-POV): network results scaled by
     // vscale, terminal results at full strength, then contempt. Computed per
     // selection, never stored.
-    float select_q(float vscale) const noexcept {
-        if (vscale == 1.0f || n_done <= 0) return Q_eff;
+    float select_q(float vscale, float k) const noexcept {
+        const float qe = q_eff(k);
+        if (vscale == 1.0f || n_done <= 0) return qe;
         const float v = (vscale * (p_win_nt - p_loss_nt) + (p_win_t - p_loss_t)) /
                         static_cast<float>(n_done);
-        return v - (Q - Q_eff);
+        return v - (Q - qe);
     }
     float Qema  = 0.0f;       // EMA of Q
     float Qdelta_sign = 0.0f; // sign of last few deltas
@@ -411,8 +420,9 @@ struct MCTSNode {
 
     // Pick best child by PUCT; lazily instantiate if missing; return child ptr.
     // walk holds this node's position; a returned child's move is pushed on it.
-    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, CollectCounts* cc,
-                                    backend::Board& walk);
+    // k is the tree's contempt_k().
+    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, float k,
+                                    CollectCounts* cc, backend::Board& walk);
 
     // Fill ordered_children[].sharp from b, this node's position. Runs once
     // per node, the first time it enters the sharp window.
@@ -502,6 +512,10 @@ public:
     MCTSNode* root() { return root_.get(); }
     const MCTSNode* root() const { return root_.get(); }
     const backend::Board& root_board() const { return root_board_; }
+    // the contempt factor q_eff and select_q take: zero until latched
+    float contempt_k() const {
+        return contempt_dir_ * params_.contempt_fight_c * contempt_t_;
+    }
     // n's position, rebuilt by replaying its path from the root's board.
     // n must be in this tree.
     backend::Board board_at(const MCTSNode* n) const;
@@ -641,8 +655,6 @@ private:
     float contempt_t_       = 0.0f;  // ramp factor latched from root |Q|
     bool  contempt_latched_ = false;
     bool latch_contempt_nolock();
-    void refresh_contempt_nolock();
-    float contempt_q_eff(const MCTSNode* n) const;
 
     // EMA alpha / decay from the *_span params, set by apply_params
     float qema_a_ = 0.0f, qema_d_ = 1.0f;

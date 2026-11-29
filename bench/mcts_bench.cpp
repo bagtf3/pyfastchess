@@ -264,6 +264,7 @@ static void dump(std::ostream& o, MCTSTree& t) {
 struct Cfg {
     const char* name;
     bool sticky, reuse, qmm;
+    float fight_c = 0.0f;
 };
 
 // walks every game line in order: a fresh tree at each gap, else advance_root
@@ -351,7 +352,8 @@ static int run(int argc, char** argv) {
         const int reps = argc > 4 ? std::atoi(argv[4]) : 3;
         const int sims = argc > 5 ? std::atoi(argv[5]) : 600;
         const Cfg cfgs[] = {{"plain", false, false, false}, {"sticky", true, false, true},
-                            {"reuse", false, true, false}, {"sticky_reuse", true, true, true}};
+                            {"reuse", false, true, false}, {"sticky_reuse", true, true, true},
+                            {"contempt", true, false, true, 0.3f}};
         Timers tm;
         for (int rep = 0; rep < reps; ++rep) {
             for (const Cfg& c : cfgs) {
@@ -362,6 +364,7 @@ static int run(int argc, char** argv) {
                 p.sticky_bounds = c.sticky;
                 p.tree_reuse = c.reuse;
                 p.qmm_force = c.qmm;
+                p.contempt_fight_c = c.fight_c;
                 clear_caches();
                 char tag[64];
                 std::snprintf(tag, sizeof tag, "r%d_%s", rep, c.name);
@@ -369,7 +372,7 @@ static int run(int argc, char** argv) {
                 std::fprintf(stderr, "%s done\n", tag);
             }
         }
-        std::printf("check ok: %zu positions x %d reps x 4 configs, %lld searches\n",
+        std::printf("check ok: %zu positions x %d reps x 5 configs, %lld searches\n",
                     npos, reps, tm.searches);
         std::printf("leaf rows: %lld stored, %lld replayed\n", rows_stored, rows_replayed);
         return 0;

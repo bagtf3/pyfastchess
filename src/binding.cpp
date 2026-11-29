@@ -493,7 +493,6 @@ PYBIND11_MODULE(_core, m) {
           .def_property_readonly("n_done", [](const MCTSNode& n){ return n.n_done; })
           .def_property_readonly("W",      [](const MCTSNode& n){ return n.W; })
           .def_property_readonly("Q",      [](const MCTSNode& n){ return n.Q; })
-          .def_property_readonly("Q_eff",  [](const MCTSNode& n){ return n.Q_eff; })
           .def_property_readonly("uci",    [](const MCTSNode& n){ return n.uci_str(); })
           .def_property_readonly("is_expanded", [](const MCTSNode& n){ return n.is_expanded; })
           .def_property_readonly("is_terminal",   [](const MCTSNode& n){ return n.is_terminal; })
@@ -713,6 +712,9 @@ PYBIND11_MODULE(_core, m) {
                "Inflight nodes requeued after repeated raw-cache misses.")
           .def("root", [](MCTSTree& t){
                return t.root(); }, py::return_value_policy::reference_internal)
+          .def("q_eff", [](const MCTSTree& t, const MCTSNode& n) {
+               return n.q_eff(t.contempt_k());
+          }, py::arg("node"), "A node of this tree's Q with contempt applied (white-POV).")
           .def("board_at", &MCTSTree::board_at, py::arg("node"),
                "Position at a node of this tree. Its move history is TRIMMED to "
                "what repetition detection and the encoders need, so history_uci() "
@@ -761,11 +763,12 @@ PYBIND11_MODULE(_core, m) {
                py::dict d;
                if (!r) return d;
                const float vs = t.active_vscale();
-               d["root"] = r->select_q(vs);
+               const float k = t.contempt_k();
+               d["root"] = r->select_q(vs, k);
                for (const auto& ce : r->ordered_children)
                     if (ce.child && ce.child->n_done > 0)
                          d[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
-                              ce.child->select_q(vs);
+                              ce.child->select_q(vs, k);
                return d;
           }, "PUCT's value term (white-POV, vscale and contempt applied) for the root "
              "and each root child with a completed backup. Read-only; for checks.")
