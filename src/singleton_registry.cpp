@@ -100,6 +100,11 @@ RawPolicyCache& raw_policy_cache() {
     return r;
 }
 
+MateTT& mate_tt() {
+    static MateTT tt;
+    return tt;
+}
+
 // ---------- convenience wrappers ----------
 CacheStats priors_cache_stats() {
     Cache& c = priors_cache();
@@ -116,10 +121,18 @@ RawStats raw_policy_cache_stats() {
     return raw_policy_cache().stats();
 }
 
+MateTTStats mate_tt_stats() {
+    return mate_tt().stats();
+}
+
 void priors_cache_clear() {
     priors_cache().clear();
 }
 
 void raw_policy_cache_clear() {
     raw_policy_cache().clear();
+}
+
+void mate_tt_clear() {
+    mate_tt().clear();
 }

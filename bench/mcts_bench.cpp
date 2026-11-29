@@ -331,6 +331,9 @@ static std::vector<size_t> shuffled(size_t n, uint64_t seed) {
 static void clear_caches() {
     priors_cache_clear();
     raw_policy_cache_clear();
+#ifdef BENCH_MATE_TT
+    mate_tt_clear();
+#endif
 }
 
 static int run(int argc, char** argv) {

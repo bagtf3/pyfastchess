@@ -11,6 +11,9 @@ option(BENCH_NEW "sources keep no board per node" OFF)
 option(BENCH_STAGE2 "leaf tokens are written during the descent" OFF)
 option(WALK_CHECK "check the walk board after every descent" OFF)
 
+if (EXISTS ${PFC_ROOT}/src/mate_tt.cpp)
+  set(HAS_MATE_TT ON)
+endif()
 add_executable(mcts_bench
     ${CMAKE_CURRENT_SOURCE_DIR}/mcts_bench.cpp
     ${PFC_ROOT}/src/backend.cpp
@@ -19,6 +22,7 @@ add_executable(mcts_bench
     ${PFC_ROOT}/src/singleton_registry.cpp
     ${PFC_ROOT}/src/controller.cpp
     ${PFC_ROOT}/src/scout.cpp
+    $<$<BOOL:${HAS_MATE_TT}>:${PFC_ROOT}/src/mate_tt.cpp>
 )
 target_include_directories(mcts_bench PRIVATE
     ${PFC_ROOT}/vendor ${PFC_ROOT}/src "${ORT_ROOT}/include")
@@ -29,6 +33,9 @@ if (BENCH_NEW)
 endif()
 if (BENCH_STAGE2)
   target_compile_definitions(mcts_bench PRIVATE BENCH_STAGE2)
+endif()
+if (EXISTS ${PFC_ROOT}/src/mate_tt.cpp)
+  target_compile_definitions(mcts_bench PRIVATE BENCH_MATE_TT)
 endif()
 if (WALK_CHECK)
   target_compile_definitions(mcts_bench PRIVATE MCTS_WALK_CHECK)

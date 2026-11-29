@@ -18,13 +18,6 @@ static inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-static inline uint64_t mix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
 
 MCTSNode::MCTSNode(
     const backend::Board& b,
@@ -55,13 +48,11 @@ MCTSNode::MCTSNode(
         window_sum = parent->window_sum + mix64(parent_hash);
         return;
     }
-    backend::Board walk = b;
-    for (int i = 0; i < static_cast<int>(b.halfmove_clock()) && walk.unmake(); ++i)
-        window_sum += mix64(walk.raw_board().hash());
+    window_sum = compute_window_sum(b);
 }
 
 uint64_t MCTSNode::proof_sig() const noexcept {
-    return window_sum + mix64(0xB0D5ULL + hmc);
+    return compute_proof_sig(window_sum, hmc);
 }
 
 backend::Board board_at(const MCTSNode* n) {
@@ -457,11 +448,9 @@ void MCTSTree::apply_params(const SearchParams& p) {
         throw std::invalid_argument("search params: sharp_M must be > 0");
     if (p.qmm_gate < 0)
         throw std::invalid_argument("search params: qmm_gate must be >= 0");
-    if (p.scout_nodes < 0 || p.scout_wide_plies < 0 || p.scout_sparse_plies < 0 ||
-        p.scout_time_us < 0)
+    if (p.scout_nodes < 0 || p.scout_plies < 0 || p.scout_time_us < 0)
         throw std::invalid_argument(
-            "search params: scout_nodes, scout_wide_plies, scout_sparse_plies and "
-            "scout_time_us must be >= 0");
+            "search params: scout_nodes, scout_plies and scout_time_us must be >= 0");
     if (p.ctrl_enable) {
         if (!controller_model())
             throw std::invalid_argument(
@@ -496,7 +485,7 @@ void MCTSTree::apply_params(const SearchParams& p) {
     q.contempt_on_ = q.contempt_fight_c > 0.0f;
     q.pruning_on_ = q.pruning_factor > 0.0f;
     q.descent_cap_on_ = q.tree_descent_cap > 0;
-    q.scout_on_ = q.scout_wide_plies + q.scout_sparse_plies > 0;
+    q.scout_on_ = q.scout_plies > 0;
 
     qema_a_ = 2.0f / (q.qema_span + 1.0f);
     qema_d_ = 1.0f - qema_a_;
@@ -641,13 +630,12 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
     // Try priors cache fast-path
     const CacheEntry* pe = priors_cache().lookup_ptr(key);
-    if (pe && !pe->priors.empty()) {
+    if (pe) {
         // expand with cached priors (placeholders; lazy children)
         // expand_with_priors should set children_have_priors = true
         expand_with_priors(node, pe->priors);
-        load_bounds(node, *pe);
-        node->scouted = node->scouted || pe->scouted;
-        scout_leaf(node, key, walk_, scout_limits());
+        const MateTTEntry* tte = load_bounds(node, key);
+        scout_leaf(node, key, walk_, scout_limits(), tte);
 
         if (node == root_.get() && params_.noise_on_ && !noise_added_) {
             apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
@@ -667,11 +655,8 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
     // if here we need to expand. reuse the movelist from the terminal check.
     expand_with_uniform_priors(node, walk_, tom.moves);
-    if (pe) {
-        load_bounds(node, *pe);
-        node->scouted = node->scouted || pe->scouted;
-    }
-    scout_leaf(node, key, walk_, scout_limits());
+    const MateTTEntry* tte = load_bounds(node, key);
+    scout_leaf(node, key, walk_, scout_limits(), tte);
 
     // with sticky_bounds a proven leaf below the root is exact:
     // it backs up like a terminal and skips the network
@@ -835,6 +820,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
     res.total_depth = total_depth;
     res.total_sharp = total_sharp;
     res.total_scout = scout_stats_.calls - scout0.calls;
+    res.total_scout_us = static_cast<uint64_t>(scout_stats_.us - scout0.us);
     res.total_scout_found = scout_stats_.wins + scout_stats_.losses -
                             scout0.wins - scout0.losses;
 
@@ -877,7 +863,6 @@ void MCTSTree::apply_result(
         }
 
         uint64_t key = (node->zobrist != 0) ? node->zobrist : node_key(board_at(node));
-        e.scouted = node->scouted && !node->is_proven();
         priors_cache().insert(key, std::move(e));
     }
 
@@ -1017,8 +1002,8 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
         if (prev && bounds_live) {
             bounds_live = n->update_bounds();
             if (bounds_live && n->zobrist)
-                priors_cache().set_bounds(n->zobrist, n->proof_sig(), n->lo,
-                                          n->hi, n->end_plies, n->proof_move);
+                mate_tt().store_bounds(n->zobrist, n->proof_sig(), n->lo,
+                                       n->hi, n->end_plies, n->proof_move);
         }
         if (prev) {
             const uint16_t old_owner = n->Qmm_is_set ? n->Qmm_best_packed : 0;
@@ -2268,50 +2253,62 @@ uint64_t MCTSTree::node_key(const backend::Board& b, int rep) const {
     return rep < 0 ? b.cache_key() : b.cache_key(rep);
 }
 
-void MCTSTree::load_bounds(MCTSNode* node, const CacheEntry& e) {
-    if (e.proof_sig != static_cast<ProofSig>(node->proof_sig())) return;
-    node->lo = e.lo;
-    node->hi = e.hi;
-    node->end_plies = e.end_plies;
-    node->proof_move = e.proof_move;
+const MateTTEntry* MCTSTree::load_bounds(MCTSNode* node, uint64_t key) {
+    if (mate_tt().empty()) return nullptr;
+    const MateTTEntry* e = mate_tt().lookup(key, node->proof_sig());
+    if (!e) return nullptr;
+    if (e->lo != -1 || e->hi != 1) {
+        node->lo = e->lo;
+        node->hi = e->hi;
+        node->end_plies = e->end_plies;
+        node->proof_move = e->proof_move;
+        if (e->is_proven()) mate_tt().note_proof_hit();
+    }
+    return e;
 }
 
 ScoutLimits MCTSTree::scout_limits() const {
     ScoutLimits lim;
     lim.nodes = params_.scout_nodes;
-    lim.wide_plies = params_.scout_wide_plies;
-    lim.sparse_plies = params_.scout_sparse_plies;
+    lim.plies = params_.scout_plies;
     lim.time_us = params_.scout_time_us;
     return lim;
 }
 
 void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& board,
-                          const ScoutLimits& lim) {
+                          const ScoutLimits& lim, const MateTTEntry* tt_entry) {
     const SearchParams& p = params_;
     if (!p.scout_on_ || node->scouted || node->is_proven()) return;
     if (node->parent && std::fabs(node->parent->Q) < p.scout_gate) return;
     node->scouted = true;
 
+    const int plies = lim.plies;
+    const int max_atk = (plies % 2 == 1) ? plies : (plies - 1);
+    const int max_def = (plies % 2 == 0) ? plies : (plies - 1);
+    if (tt_entry) {
+        const bool atk_covered = (max_atk < 1) || (tt_entry->no_atk_plies >= max_atk);
+        const bool def_covered = (max_def < 2) || (tt_entry->no_def_plies >= max_def);
+        if (atk_covered && def_covered) {
+            mate_tt().note_disproof_hit();
+            return;
+        }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
-    const ScoutResult r = mate_scout(board, lim);
+    const ScoutResult r = mate_scout(board, lim, &mate_tt(), node->window_sum);
     ScoutStats& s = scout_stats_;
     s.us += std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - t0).count();
     ++s.calls;
     s.nodes += r.nodes;
-    // scouted marks a position with no proof; a proof lives in the bounds,
-    // tied to its history, so another history scouts again
-    if (!r.result) {
-        priors_cache().set_scouted(key);
-        return;
-    }
+    if (!r.result) return;
     ++(r.result > 0 ? s.wins : s.losses);
 
     const int8_t v = static_cast<int8_t>((r.result > 0) == (node->stm_pov > 0.0f) ? 1 : -1);
     node->lo = node->hi = v;
     node->end_plies = static_cast<int16_t>(r.plies);
     node->proof_move = r.move;
-    priors_cache().set_bounds(key, node->proof_sig(), v, v, node->end_plies, r.move);
+    mate_tt().store_bounds(key, node->proof_sig(), v, v, node->end_plies, r.move);
 }
 
 

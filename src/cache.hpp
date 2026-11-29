@@ -38,37 +38,16 @@ struct PriorEntry {
     f16 raw_prior;               // raw softmax prior (post softmax, pre fudging)
 };
 
-// Stored proof signature: MCTSNode::proof_sig(), or its low 32 bits with
-// PF_PROOF_SIG32.
-#ifdef PF_PROOF_SIG32
-using ProofSig = uint32_t;
-#else
-using ProofSig = uint64_t;
-#endif
-
-// Priors cache entry: fudged priors for all legal moves + NN leaf WDL, and
-// proven bounds. Written by apply_result (on first NN resolution) and by
-// backup when bounds change. Empty priors = a bounds-only entry, a priors
-// miss for expansion. WDL is always the original NN leaf output.
+// Priors cache entry: fudged priors for all legal moves + NN leaf WDL.
+// Written by apply_result on first NN resolution. WDL is always the original
+// NN leaf output. Pure 48 bytes (proven bounds & scout disproofs live in MateTT).
 struct CacheEntry {
     std::vector<PriorEntry> priors;
     WDL wdl;                  // NN leaf WDL (white-POV); never replaced with accumulated Q
     float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
     int visits = 0;           // node visit count when this entry was last written
-    // proven bounds (white-POV) and the proving move (packed) for the history
-    // proof_sig names; see MCTSNode
-    int8_t lo = -1;
-    int8_t hi = 1;
-    int16_t end_plies = 0;
-    uint16_t proof_move = 0;
-    bool scouted = false;     // the mate scout has run on this position
-    ProofSig proof_sig = 0;
 };
-#ifdef PF_PROOF_SIG32
-static_assert(sizeof(CacheEntry) == 56, "CacheEntry layout");
-#else
-static_assert(sizeof(CacheEntry) == 64, "CacheEntry layout");
-#endif
+static_assert(sizeof(CacheEntry) == 48, "CacheEntry layout");
 
 // LRU priors cache: stores processed priors + NN value keyed by zobrist.
 // Long-lived across the entire session; 1.2M capacity.
@@ -85,13 +64,6 @@ public:
 
     // returns pointer to entry & touches LRU; nullptr if miss
     const CacheEntry* lookup_ptr(uint64_t key);
-
-    // stores bounds on the key's entry and touches it; a miss creates a
-    // bounds-only entry
-    void set_bounds(uint64_t key, uint64_t sig, int8_t lo, int8_t hi,
-                    int16_t end_plies, uint16_t proof_move);
-    // sets scouted on an existing entry; a miss does nothing
-    void set_scouted(uint64_t key);
 
     // clear cache and reset counters
     void clear();

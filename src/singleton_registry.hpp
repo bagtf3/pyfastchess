@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache.hpp"
+#include "mate_tt.hpp"
 #include <array>
 #include <memory>
 #include <cstdint>
@@ -14,8 +15,7 @@
 // Process-global singletons used by MCTS.
 //
 // priors_cache()      LRU Cache, 1.2M capacity.
-//                     Stores "fudged" priors + NN value keyed by zobrist,
-//                     and proven bounds (bounds-only entries have no priors).
+//                     Stores "fudged" priors + NN value keyed by zobrist.
 //                     "Fudged" = raw NN softmax output after uniform_eps mixing
 //                     (blends in a flat uniform prior) and prior_clip_max clipping
 //                     (caps any single move prior), then renormalized.
@@ -23,6 +23,11 @@
 //                     in this process. Updated by apply_result on first NN
 //                     resolution, and periodically refreshed with visit-derived
 //                     priors by maybe_update_priors_cache.
+//
+// mate_tt()           Fixed-size 2-way MateTT, 262k buckets x 2 slots = 16 MB.
+//                     Stores proven bounds and mate_scout disproofs keyed by
+//                     full 64-bit cache_key + 64-bit proof_sig. Survives
+//                     priors_cache_clear() (retrains) and advance_root.
 //
 // raw_policy_cache()  RawPolicyCache, 48k capacity, deque eviction.
 //                     Mailbox for NN inference results: Python writes raw outputs
@@ -91,10 +96,13 @@ private:
 // ---------------- Singletons accessors ----------------
 Cache& priors_cache();          // LRU cache, 1.2M capacity
 RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox, 48k capacity
+MateTT& mate_tt();              // 2-way MateTT, 524k slots (16 MB)
 
 // Convenience wrappers for stats/clear (useful to expose to python)
 CacheStats priors_cache_stats();
 RawStats raw_policy_cache_stats();
+MateTTStats mate_tt_stats();
 
 void priors_cache_clear();
 void raw_policy_cache_clear();
+void mate_tt_clear();

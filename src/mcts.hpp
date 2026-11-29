@@ -59,6 +59,7 @@ struct CollectResults {
     uint64_t total_sharp = 0;
     uint64_t total_scout = 0;         // mate scout calls
     uint64_t total_scout_found = 0;   // of those, proofs (wins + losses)
+    uint64_t total_scout_us = 0;      // their summed run time
 };
 
 // Every search parameter, as (type, name, default). Expanded into the
@@ -104,14 +105,15 @@ struct CollectResults {
 //   selection skips proven-lost children, and a proven root plays and sends
 //   every visit to its proof_move; the stop rules still end the search.
 //   Bounds and proof moves are tracked, and cached, either way.
-// scout: the mate scout (scout.hpp) is on when scout_wide_plies +
-//   scout_sparse_plies > 0. It runs once on a fresh leaf whose parent's |Q|
-//   is at least scout_gate (0 = every leaf; the root always qualifies), and
-//   not again on a position its priors-cache entry marks scouted with no
-//   proof. scout_nodes (0 = no cap), scout_wide_plies, scout_sparse_plies
-//   and scout_time_us (0 = no cap) are the default ScoutLimits. A proof sets the leaf's bounds and its priors-cache entry;
-//   with sticky_bounds the leaf is then exact and never reaches the network,
-//   without it the leaf is evaluated as usual and only the bounds are kept.
+// scout: the mate scout (scout.hpp) is on when scout_plies > 0 (0 = off;
+//   mate_tt() still stores and loads sticky bounds when off). It runs once on
+//   a fresh leaf whose parent's |Q| is at least scout_gate (0 = every leaf;
+//   the root always qualifies), and skips positions already proven or
+//   disproved to scout_plies in mate_tt(). scout_nodes (0 = no cap),
+//   scout_plies and scout_time_us (0 = no cap) are the default ScoutLimits. A
+//   proof sets the leaf's bounds and its mate_tt() entry; with sticky_bounds
+//   the leaf is then exact and never reaches the network, without it the leaf
+//   is evaluated as usual and only the bounds are kept.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
@@ -161,8 +163,7 @@ struct CollectResults {
     X(bool,  sticky_bounds,            false)                               \
     X(float, scout_gate,               0.75f)                               \
     X(int,   scout_nodes,              0)                                   \
-    X(int,   scout_wide_plies,         0)                                   \
-    X(int,   scout_sparse_plies,       0)                                   \
+    X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)
 
 struct SearchParams {
@@ -177,7 +178,7 @@ struct SearchParams {
     bool contempt_on_ = false;        // contempt_fight_c > 0
     bool pruning_on_ = false;         // pruning_factor > 0
     bool descent_cap_on_ = false;     // tree_descent_cap > 0
-    bool scout_on_ = false;           // scout_wide_plies + scout_sparse_plies > 0
+    bool scout_on_ = false;           // scout_plies > 0
 };
 
 #define SEARCH_FLAGS(X) \
@@ -531,9 +532,9 @@ public:
     // (Board::cache_key), so a repeated position gets its own NN eval instead
     // of the first occurrence's. rep < 0 scans for it.
     uint64_t node_key(const backend::Board& b, int rep = -1) const;
-    // Copies a priors-cache entry's bounds onto node when its proof_sig
-    // matches the node's history.
-    static void load_bounds(MCTSNode* node, const CacheEntry& e);
+    // Copies a mate_tt() entry's bounds onto node when its proof_sig matches
+    // the node's history; returns the entry (or nullptr on miss).
+    static const MateTTEntry* load_bounds(MCTSNode* node, uint64_t key);
 
     // Mate scout cost and results over this tree's life.
     struct ScoutStats {
@@ -629,9 +630,9 @@ private:
     // The scout params as ScoutLimits, the default for scout_leaf.
     ScoutLimits scout_limits() const;
     // Runs the scout on a fresh leaf (board is its position) when the gate
-    // allows it; a proof sets the node's bounds and its priors-cache entry.
+    // allows it; a proof sets the node's bounds and its mate_tt() entry.
     void scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& board,
-                    const ScoutLimits& lim);
+                    const ScoutLimits& lim, const MateTTEntry* tt_entry);
 
     int qmm_gate_visits() const { return std::max(1, params_.qmm_gate); }
     void on_qmm_new_best(MCTSNode* n);

@@ -857,7 +857,8 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("total_depth", &CollectResults::total_depth)
           .def_readonly("total_sharp", &CollectResults::total_sharp)
           .def_readonly("total_scout", &CollectResults::total_scout)
-          .def_readonly("total_scout_found", &CollectResults::total_scout_found);
+          .def_readonly("total_scout_found", &CollectResults::total_scout_found)
+          .def_readonly("total_scout_us", &CollectResults::total_scout_us);
 
 
      py::class_<MCTSForest>(m, "MCTSForest")
@@ -979,8 +980,25 @@ PYBIND11_MODULE(_core, m) {
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
 
-          m.def("priors_cache_bounds", [](uint64_t key) -> py::object {
-               const CacheEntry* e = priors_cache().lookup_ptr(key);
+          m.def("mate_tt_stats", []() {
+               MateTTStats s = mate_tt_stats();
+               py::dict d;
+               d["size"] = s.size;
+               d["capacity"] = s.capacity;
+               d["evictions"] = s.evictions;
+               d["queries"] = s.queries;
+               d["hits"] = s.hits;
+               d["proof_hits"] = s.proof_hits;
+               d["disproof_hits"] = s.disproof_hits;
+               return d;
+          }, "Return MateTT stats.");
+
+          m.def("mate_tt_clear", []() { mate_tt_clear(); }, "Clear the MateTT.");
+
+          m.def("mate_tt_lookup", [](uint64_t key, py::object proof_sig) -> py::object {
+               const MateTTEntry* e = proof_sig.is_none()
+                    ? mate_tt().lookup_any(key)
+                    : mate_tt().lookup(key, proof_sig.cast<uint64_t>());
                if (!e) return py::none();
                py::dict d;
                d["proof_sig"] = uint64_t(e->proof_sig);
@@ -989,17 +1007,17 @@ PYBIND11_MODULE(_core, m) {
                d["end_plies"] = int(e->end_plies);
                d["proof_move"] = e->proof_move
                     ? backend::Board::uci_from_packed(e->proof_move) : std::string();
-               d["scouted"] = e->scouted;
-               d["has_priors"] = !e->priors.empty();
+               d["no_atk_plies"] = int(e->no_atk_plies);
+               d["no_def_plies"] = int(e->no_def_plies);
                return d;
-          }, py::arg("key"), "Bounds on the priors cache entry for key, or None.");
+          }, py::arg("key"), py::arg("proof_sig") = py::none(),
+             "Inspect a MateTT entry by key (and optional proof_sig), or None.");
 
-          m.def("mate_scout", [](const backend::Board& b, int nodes, int wide_plies,
-                                 int sparse_plies, int time_us) {
+          m.def("mate_scout", [](const backend::Board& b, int nodes, int plies,
+                                 int time_us) {
                ScoutLimits lim;
                lim.nodes = nodes;
-               lim.wide_plies = wide_plies;
-               lim.sparse_plies = sparse_plies;
+               lim.plies = plies;
                lim.time_us = time_us;
                const ScoutResult r = mate_scout(b, lim);
                py::dict d;
@@ -1009,8 +1027,8 @@ PYBIND11_MODULE(_core, m) {
                d["nodes"] = r.nodes;
                d["timed_out"] = r.timed_out;
                return d;
-          }, py::arg("board"), py::arg("nodes") = 10000, py::arg("wide_plies") = 0,
-             py::arg("sparse_plies") = 7, py::arg("time_us") = 0,
+          }, py::arg("board"), py::arg("nodes") = 10000, py::arg("plies") = 5,
+             py::arg("time_us") = 0,
              "Mate scout on board (see scout.hpp). result is STM-POV: +1 mates "
              "in plies, -1 gets mated in plies, 0 no proof; move is the mating "
              "move or the longest defence.");

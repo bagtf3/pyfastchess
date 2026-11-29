@@ -3,23 +3,21 @@
 #include <cstdint>
 #include "backend.hpp"
 
-// Mate scout: a proof search with no network for a forced mate either way
-// from a position, under the game's own terminal rules (terminal_or_legal_moves on
-// the board and its history, so repetitions and the fifty-move rule count).
-// The defender always plays every legal move. The attacker plays every move
-// on the first wide_plies plies, then checks, captures and promotions for
-// sparse_plies more; on its last ply only checks, the only moves that can
-// mate. Iterative deepening, one ply at a time, alternates the two
-// directions (odd depths: the side to move mates; even: it gets mated), so
-// a proof is the shortest mate either way under those moves. One node
-// budget and one time limit cover the whole call; a search that runs out
-// of either emits only a proof it had already completed. The clock is read
-// every kClockEvery nodes.
+// Mate scout: a full-width proof search with no network for a forced mate
+// either way from a position, under the game's own terminal rules
+// (terminal_or_legal_moves on the board and its history, so repetitions and
+// the fifty-move rule count). Both sides play every legal move; on the
+// attacker's last ply (left == 1) only checks are tried, the only moves that
+// can mate. Attacker moves are ordered: check+capture, check, capture, quiet.
+// Iterative deepening, one ply at a time, alternates the two directions (odd
+// depths: the side to move mates; even: it gets mated), so a proof is the
+// shortest mate either way. One node budget and one time limit cover the
+// whole call; a search that runs out of either emits only a proof it had
+// already completed. The clock is read every kClockEvery nodes.
 struct ScoutLimits {
     int nodes = 0;          // positions pushed, over every depth and direction;
                             // 0 = no cap
-    int wide_plies = 0;
-    int sparse_plies = 0;
+    int plies = 0;          // max search depth in plies (0 = off)
     int time_us = 0;        // 0 = no time limit
 };
 
@@ -33,4 +31,8 @@ struct ScoutResult {
     bool timed_out = false;
 };
 
+class MateTT;
+
 ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim);
+ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
+                       MateTT* tt, uint64_t root_window_sum);
