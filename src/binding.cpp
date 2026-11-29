@@ -516,11 +516,6 @@ PYBIND11_MODULE(_core, m) {
                    return py::make_tuple(n.value.loss, n.value.draw, n.value.win);
                return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
           }, "Raw NN leaf WDL (win,draw,loss), STM-POV (win/loss swapped for black).")
-          .def_property_readonly("board",[](const MCTSNode& n){ return board_at(&n); },
-                                   py::return_value_policy::copy,
-               "Position at this node. Its move history is TRIMMED to what "
-               "repetition detection and the encoders need, so history_uci() "
-               "and history_size() are truncated here. Use game_ply() for ply.")
           .def_property_readonly("zobrist", [](const MCTSNode& n){ return n.zobrist; })
           .def_property_readonly("legal_moves", [](const MCTSNode& n){
                std::vector<std::string> moves;
@@ -531,19 +526,12 @@ PYBIND11_MODULE(_core, m) {
           })
 
           .def("get_prior", [](const MCTSNode& n, const std::string& uci){
-               const uint16_t want = board_at(&n).packed_from_uci(uci);
                for (const auto &ce : n.ordered_children) {
-                    if (ce.packed_move == want) return static_cast<float>(ce.prior);
+                    if (backend::Board::uci_from_packed(ce.packed_move) == uci)
+                         return static_cast<float>(ce.prior);
                }
                return 0.0f;
           }, py::arg("move_uci"))
-
-          .def("search_context_features", [](MCTSNode& n) {
-               if (!n.children_have_priors)
-                    throw std::runtime_error("search_context_features: node has no priors");
-               return float_array(n.search_context_features(board_at(&n)));
-          }, "Scaled controller input (float32), named NN_FEATURE_NAMES +\n"
-             "BOARD_FEATURE_NAMES, read from this node's WDL and children.")
 
           .def("priors", [](const MCTSNode& n){
                py::dict out;
@@ -683,7 +671,7 @@ PYBIND11_MODULE(_core, m) {
                     wdl.loss = wdl_tuple[2].cast<float>();
                     std::vector<PriorEntry> entries;
                     entries.reserve(move_priors.size());
-                    const backend::Board nb = board_at(node);
+                    const backend::Board nb = t.board_at(node);
                     for (const auto& p : move_priors) {
                         const uint16_t packed = nb.packed_from_uci(p.first);
                         uint16_t midx = NO_MOVE_IDX;
@@ -725,6 +713,18 @@ PYBIND11_MODULE(_core, m) {
                "Inflight nodes requeued after repeated raw-cache misses.")
           .def("root", [](MCTSTree& t){
                return t.root(); }, py::return_value_policy::reference_internal)
+          .def("board_at", &MCTSTree::board_at, py::arg("node"),
+               "Position at a node of this tree. Its move history is TRIMMED to "
+               "what repetition detection and the encoders need, so history_uci() "
+               "and history_size() are truncated here. Use game_ply() for ply.")
+
+          .def("search_context_features", [](MCTSTree& t) {
+               MCTSNode* r = t.root();
+               if (!r || !r->children_have_priors)
+                    throw std::runtime_error("search_context_features: root has no priors");
+               return float_array(r->search_context_features(t.root_board()));
+          }, "Scaled controller input (float32), named NN_FEATURE_NAMES +\n"
+             "BOARD_FEATURE_NAMES, read from the root's WDL and children.")
 
           .def("search_check_in_features", [](MCTSTree& t) {
                return float_array(t.search_check_in_features());

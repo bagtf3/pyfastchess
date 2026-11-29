@@ -383,9 +383,6 @@ struct MCTSNode {
     std::vector<ChildEntry> ordered_children;
 
     // --- State ---
-    // Position of a root node; null below the root, where board_at rebuilds it
-    // and the search walks its tree's single board instead.
-    std::unique_ptr<backend::Board> root_board;
     uint64_t zobrist = 0;   // computed lazily when the node is first selected
 
     bool is_expanded = false;
@@ -421,12 +418,10 @@ struct MCTSNode {
     // per node, the first time it enters the sharp window.
     void tag_sharp_children(const chess::Board& b);
 
-    // Controller input with this node, at position board, as the search root,
-    // built on first call and cached. Needs the node expanded with priors;
-    // tags the children's sharp flags if not yet done.
-    const SearchContextFeatures& search_context_features(const backend::Board& board);
-    // cleared when the node becomes the root
-    std::unique_ptr<SearchContextFeatures> search_context_cache;
+    // Controller input with this node, at position board, as the search root.
+    // Needs the node expanded with priors; tags the children's sharp flags if
+    // not yet done.
+    SearchContextFeatures search_context_features(const backend::Board& board);
 
     // safe, convenient accessors for the atomic visit counter
     int visit_count() const noexcept {
@@ -438,9 +433,6 @@ struct MCTSNode {
         N.fetch_add(delta, std::memory_order_relaxed);
     }
 };
-
-// n's position, rebuilt by replaying its path from its root's board.
-backend::Board board_at(const MCTSNode* n);
 
 // Pops the moves counted in n off b when it goes out of scope.
 struct WalkUndo {
@@ -509,7 +501,10 @@ public:
     // Accessors
     MCTSNode* root() { return root_.get(); }
     const MCTSNode* root() const { return root_.get(); }
-    const backend::Board& root_board() const { return *root_->root_board; }
+    const backend::Board& root_board() const { return root_board_; }
+    // n's position, rebuilt by replaying its path from the root's board.
+    // n must be in this tree.
+    backend::Board board_at(const MCTSNode* n) const;
 
     // Calls fn with n's position: n's path from the root is pushed on the
     // walk board and popped after. n must be in this tree.
@@ -608,6 +603,7 @@ private:
     std::unique_ptr<MCTSNode> root_;
     SearchParams params_;
     std::vector<MCTSNode*> last_path_;
+    backend::Board root_board_;   // the root's position
     // The root's position plus the moves of the descent in progress; back at
     // the root between descents.
     backend::Board walk_;

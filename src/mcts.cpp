@@ -28,7 +28,6 @@ MCTSNode::MCTSNode(
     : parent(parent_), packed_from_parent(packed_from_parent_),
       hmc(static_cast<uint8_t>(b.halfmove_clock()))
 {
-    if (!parent) root_board = std::make_unique<backend::Board>(b);
     zobrist = 0ULL;
     stm_pov = b.white_to_move() ? 1.0f : -1.0f;
 
@@ -55,11 +54,11 @@ uint64_t MCTSNode::proof_sig() const noexcept {
     return compute_proof_sig(window_sum, hmc);
 }
 
-backend::Board board_at(const MCTSNode* n) {
+backend::Board MCTSTree::board_at(const MCTSNode* n) const {
     std::vector<uint16_t> moves;
     for (; n && n->parent; n = n->parent) moves.push_back(n->packed_from_parent);
-    if (!n || !n->root_board) throw std::runtime_error("board_at: no root board");
-    backend::Board b = *n->root_board;
+    if (n != root_.get()) throw std::runtime_error("board_at: node not in this tree");
+    backend::Board b = root_board_;
     for (size_t i = moves.size(); i-- > 0;) b.push_packed(moves[i]);
     return b;
 }
@@ -360,8 +359,7 @@ void MCTSNode::tag_sharp_children(const chess::Board& b) {
     sharp_tagged = true;
 }
 
-const SearchContextFeatures& MCTSNode::search_context_features(const backend::Board& board) {
-    if (search_context_cache) return *search_context_cache;
+SearchContextFeatures MCTSNode::search_context_features(const backend::Board& board) {
     if (!sharp_tagged) tag_sharp_children(board.raw_board());
     const chess::Board& bd = board.raw_board();
     const chess::Square ksq = bd.kingSq(bd.sideToMove());
@@ -391,8 +389,7 @@ const SearchContextFeatures& MCTSNode::search_context_features(const backend::Bo
         }
     }
 
-    auto out = std::make_unique<SearchContextFeatures>();
-    SearchContextFeatures& f = *out;
+    SearchContextFeatures f;
     const bool white = board.white_to_move();
     const float w = white ? value.win : value.loss;
     const float d = value.draw;
@@ -412,8 +409,7 @@ const SearchContextFeatures& MCTSNode::search_context_features(const backend::Bo
     backend::BoardFeatures bf = backend::board_features(board, mc);
     backend::scale_board_features(bf);
     std::copy(bf.begin(), bf.end(), f.begin() + NUM_NN_FEATURES);
-    search_context_cache = std::move(out);
-    return *search_context_cache;
+    return f;
 }
 
 // ------------------------- MCTSTree -------------------------
@@ -424,6 +420,7 @@ MCTSTree::MCTSTree(const backend::Board& root_board, const SearchParams& params)
     root_ = std::make_unique<MCTSNode>(root_board, nullptr, uint16_t(0),
                                        params_.recent_visits_span);
     root_->zobrist = node_key(root_board);
+    root_board_ = root_board;
     walk_ = root_board;
 }
 
@@ -1629,7 +1626,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     bool force_reuse = std::abs(old_root->Q) > 0.9f;
     if (!params_.ctrl_enable && (params_.tree_reuse || force_reuse)) {
         // one parse at the boundary instead of a scan over uci strings
-        const uint16_t mv_packed = old_root->root_board->packed_from_uci(mv);
+        const uint16_t mv_packed = root_board_.packed_from_uci(mv);
 
         for (auto it = old_root->ordered_children.begin();
              it != old_root->ordered_children.end();
@@ -1638,16 +1635,14 @@ bool MCTSTree::advance_root(const std::string& mv) {
 
             auto new_root = std::move(it->child);
             new_root->parent = nullptr;
-            new_root->root_board = std::move(old_root->root_board);
-            new_root->root_board->push_packed(mv_packed);
-            walk_ = *new_root->root_board;
+            root_board_.push_packed(mv_packed);
+            walk_ = root_board_;
             old_root->ordered_children.erase(it);
 
             tree_epoch_ += 1;
             filter_queues_for_new_root(new_root.get(), tree_epoch_);
 
             root_ = std::move(new_root);
-            root_->search_context_cache.reset();
             latch_contempt_nolock();
             refresh_contempt_nolock();
 
@@ -1667,7 +1662,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     // No reuse: create a fresh root (old tree will be discarded).
     // Trim here and only here: the walk board copies this board, so one trim
     // per move bounds every position the search reaches.
-    backend::Board nb = *old_root->root_board;
+    backend::Board nb = root_board_;
     nb.prepare_for_push(std::max<size_t>(
         static_cast<size_t>(nb.halfmove_clock()) + 2, backend::HISTORY_FLOOR));
     if (!nb.push_uci(mv)) {
@@ -1683,6 +1678,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     root_ = std::make_unique<MCTSNode>(nb, nullptr, uint16_t(0),
                                        params_.recent_visits_span);
     root_->zobrist = node_key(nb);
+    root_board_ = nb;
     walk_ = nb;
     latch_contempt_nolock();   // fresh root: resets to neutral until warmed up
     return true;
@@ -2403,15 +2399,10 @@ bench_search_context_features(const std::vector<backend::Board>& boards, int rep
         return backend::board_features(boards[i])[backend::BF_PASSED_US];
     }));
     out.emplace_back("context_sharp_cached", time_group([&](size_t i) {
-        roots[i]->search_context_cache.reset();
         return roots[i]->search_context_features(boards[i])[20];
     }));
     out.emplace_back("context_sharp_fresh", time_group([&](size_t i) {
-        roots[i]->search_context_cache.reset();
         roots[i]->sharp_tagged = false;
-        return roots[i]->search_context_features(boards[i])[20];
-    }));
-    out.emplace_back("context_cache_hit", time_group([&](size_t i) {
         return roots[i]->search_context_features(boards[i])[20];
     }));
     return out;
