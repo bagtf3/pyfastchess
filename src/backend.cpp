@@ -10,6 +10,7 @@
 #include <vector>
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <array>
 #include "chess.hpp"
 #include "backend.hpp"
@@ -95,6 +96,7 @@ bool Board::push_uci(const std::string& uci) {
     if (m == chess::Move::NO_MOVE) {
         return false;  // invalid given current position
     }
+    ring_save();
     board_.makeMove(m);
     history_.push_back(m);
     ++ply_;
@@ -107,6 +109,7 @@ bool Board::unmake() {
     history_.pop_back();
     board_.unmakeMove(m);
     if (ply_) --ply_;
+    if (ring_n_) --ring_n_;
     return true;
 }
 
@@ -387,7 +390,19 @@ std::vector<std::string> Board::history_uci() const {
     return out;
 }
 
-void Board::clear_history() { history_.clear(); }
+void Board::clear_history() {
+    history_.clear();
+    ring_n_ = 0;
+}
+
+void Board::ring_save() noexcept {
+    uint64_t* s = ring_[ply_ % RING_FRAMES].data();
+    for (int pt = 0; pt < 6; ++pt)
+        s[pt] = board_.pieces(static_cast<chess::PieceType::underlying>(pt)).getBits();
+    s[6] = board_.us(chess::Color::WHITE).getBits();
+    s[7] = board_.us(chess::Color::BLACK).getBits();
+    if (ring_n_ < RING_FRAMES) ++ring_n_;
+}
 
 std::string Board::san(const std::string& uci) const {
     chess::Move move = chess::uci::uciToMove(board_, uci);
@@ -723,6 +738,7 @@ Board::packed_pairs_from_moves(const chess::Movelist& ml) const {
 bool Board::push_packed(uint16_t packed) {
     if (packed == chess::Move::NO_MOVE) return false;
     const chess::Move m(packed);
+    ring_save();
     board_.makeMove(m);
     history_.push_back(m);
     ++ply_;
@@ -1289,12 +1305,371 @@ static void write_history_tokens(Board& b, int K, T* out) {
 std::vector<int16_t> board_to_history_tokens(const Board& b, int K) {
     std::vector<int16_t> out(static_cast<size_t>(K) * 64 + K + 3, 0);
     Board tmp = b;
-    write_history_tokens(tmp, K, out.data());
+    if (K == HISTORY_K) {
+        uint8_t row[HISTORY_WIDTH];
+        history_tokens_inplace(tmp, row);
+        std::copy(row, row + HISTORY_WIDTH, out.begin());
+    } else {
+        write_history_tokens(tmp, K, out.data());
+    }
     return out;
 }
 
-void history_tokens_inplace(Board& b, uint8_t* out) {
+void history_tokens_unmake(Board& b, uint8_t* out) {
     write_history_tokens(b, HISTORY_K, out);
+}
+
+namespace {
+
+inline uint64_t bswap64(uint64_t x) {
+#if defined(_MSC_VER)
+    return _byteswap_uint64(x);
+#else
+    return __builtin_bswap64(x);
+#endif
+}
+
+// between: squares strictly between two aligned squares; line: the full line
+// through them. Both 0 when the squares are not aligned.
+struct LineTables {
+    uint64_t between[64][64]{};
+    uint64_t line[64][64]{};
+    LineTables() {
+        for (int a = 0; a < 64; ++a)
+            for (int b = 0; b < 64; ++b) {
+                const int ra = a >> 3, fa = a & 7, rb = b >> 3, fb = b & 7;
+                const int dr = (rb > ra) - (rb < ra), df = (fb > fa) - (fb < fa);
+                const bool aligned = a != b && (ra == rb || fa == fb ||
+                                                std::abs(rb - ra) == std::abs(fb - fa));
+                if (!aligned) continue;
+                for (int r = ra + dr, f = fa + df; r != rb || f != fb; r += dr, f += df)
+                    between[a][b] |= 1ull << (r * 8 + f);
+                for (int s : {1, -1})
+                    for (int r = ra, f = fa; r >= 0 && r < 8 && f >= 0 && f < 8;
+                         r += s * dr, f += s * df)
+                        line[a][b] |= 1ull << (r * 8 + f);
+            }
+    }
+};
+const LineTables LINES;
+
+// SPREAD[x]: byte j is 1 where bit j of x is set
+struct SpreadTable {
+    uint64_t v[256];
+    SpreadTable() {
+        for (int x = 0; x < 256; ++x) {
+            v[x] = 0;
+            for (int j = 0; j < 8; ++j)
+                if (x >> j & 1) v[x] |= 1ull << (8 * j);
+        }
+    }
+};
+const SpreadTable SPREAD;
+
+// Per-square counts held bit-sliced in four bitboards (counts up to 15).
+struct SlicedCount {
+    uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    void add(uint64_t a) {
+        uint64_t c = b0 & a; b0 ^= a; a = c;
+        c = b1 & a; b1 ^= a; a = c;
+        c = b2 & a; b2 ^= a; a = c;
+        b3 ^= a;
+    }
+    // 64 u8 counts; flip mirrors the ranks
+    void write(bool flip, uint8_t* out) const {
+        uint64_t p0 = b0, p1 = b1, p2 = b2, p3 = b3;
+        if (flip) { p0 = bswap64(p0); p1 = bswap64(p1); p2 = bswap64(p2); p3 = bswap64(p3); }
+        for (int r = 0; r < 8; ++r) {
+            const int s = 8 * r;
+            const uint64_t v = SPREAD.v[(p0 >> s) & 255] | SPREAD.v[(p1 >> s) & 255] << 1 |
+                               SPREAD.v[(p2 >> s) & 255] << 2 | SPREAD.v[(p3 >> s) & 255] << 3;
+            std::memcpy(out + s, &v, 8);
+        }
+    }
+};
+
+// Pieces of side c pinned to c's king.
+uint64_t pinned_pieces(const chess::Board& bd, chess::Color c, int k) {
+    using chess::PieceType;
+    const chess::Color e = ~c;
+    const uint64_t eq = bd.pieces(PieceType::QUEEN, e).getBits();
+    const uint64_t erq = bd.pieces(PieceType::ROOK, e).getBits() | eq;
+    const uint64_t ebq = bd.pieces(PieceType::BISHOP, e).getBits() | eq;
+    uint64_t snipers =
+        (chess::attacks::rook(chess::Square(k), 0ull).getBits() & erq) |
+        (chess::attacks::bishop(chess::Square(k), 0ull).getBits() & ebq);
+    const uint64_t occ = bd.occ().getBits();
+    const uint64_t own = bd.us(c).getBits();
+    uint64_t pinned = 0;
+    while (snipers) {
+        const int s = ctzll_u64(snipers);
+        snipers &= snipers - 1;
+        const uint64_t blk = LINES.between[k][s] & occ;
+        if (blk && !(blk & (blk - 1)) && (blk & own)) pinned |= blk;
+    }
+    return pinned;
+}
+
+template <chess::Color::underlying c>
+void side_attack_counts(const chess::Board& bd, SlicedCount* ctr) {
+    using chess::PieceType;
+    using chess::Square;
+    using chess::attacks;
+    const int k = bd.kingSq(c).index();
+    const uint64_t pinned = pinned_pieces(bd, c, k);
+    const uint64_t occ = bd.occ().getBits();
+    const uint64_t* line = LINES.line[k];
+
+    const uint64_t pawns = bd.pieces(PieceType::PAWN, c).getBits();
+    const chess::Bitboard free_pawns(pawns & ~pinned);
+    ctr[0].add(attacks::pawnLeftAttacks<c>(free_pawns).getBits());
+    ctr[0].add(attacks::pawnRightAttacks<c>(free_pawns).getBits());
+    for (uint64_t p = pawns & pinned; p; p &= p - 1) {
+        const int sq = ctzll_u64(p);
+        ctr[0].add(attacks::pawn(c, Square(sq)).getBits() & line[sq]);
+    }
+
+    // a pinned knight never moves along its pin line
+    for (uint64_t n = bd.pieces(PieceType::KNIGHT, c).getBits() & ~pinned; n; n &= n - 1)
+        ctr[1].add(attacks::knight(Square(ctzll_u64(n))).getBits());
+
+    auto sliders = [&](PieceType pt, int slot) {
+        for (uint64_t s = bd.pieces(pt, c).getBits(); s; s &= s - 1) {
+            const int sq = ctzll_u64(s);
+            uint64_t a = 0;
+            if (pt != PieceType::ROOK) a |= attacks::bishop(Square(sq), occ).getBits();
+            if (pt != PieceType::BISHOP) a |= attacks::rook(Square(sq), occ).getBits();
+            if (pinned >> sq & 1) a &= line[sq];
+            ctr[slot].add(a);
+        }
+    };
+    sliders(PieceType::BISHOP, 2);
+    sliders(PieceType::ROOK, 3);
+    sliders(PieceType::QUEEN, 4);
+    ctr[5].add(attacks::king(Square(k)).getBits());
+}
+
+constexpr chess::PieceType XC1_PT[6] = {
+    chess::PieceType::PAWN, chess::PieceType::KNIGHT, chess::PieceType::BISHOP,
+    chess::PieceType::ROOK, chess::PieceType::QUEEN, chess::PieceType::KING
+};
+
+// Frames f..HISTORY_K-1 of b's bit planes, unmaking b one move per frame and
+// pushing each move back once the older frames are written. Repetition flags
+// follow history_frames.
+void xc1_frames(Board& b, int f, int H, chess::Color us, bool flip, uint8_t* out,
+                uint8_t& rep, uint8_t& present) {
+    const chess::Board& rb = b.raw_board();
+    uint8_t* fr = out + static_cast<size_t>(f) * 96;
+    for (int side = 0; side < 2; ++side) {
+        const chess::Color col = side ? ~us : us;
+        for (int p = 0; p < 6; ++p) {
+            uint64_t bb = rb.pieces(XC1_PT[p], col).getBits();
+            if (flip) bb = bswap64(bb);
+            std::memcpy(fr + (side * 6 + p) * 8, &bb, 8);
+        }
+    }
+    if (H >= 2 && f < H && b.is_repetition(1)) rep |= static_cast<uint8_t>(1 << f);
+    if (f > 0) present |= static_cast<uint8_t>(1 << (f - 1));
+    if (f + 1 >= HISTORY_K) return;
+    const std::optional<chess::Move> m = b.last_move();
+    if (!m || !b.unmake()) {
+        std::memset(fr + 96, 0, static_cast<size_t>(HISTORY_K - f - 1) * 96);
+        return;
+    }
+    xc1_frames(b, f + 1, H, us, flip, out, rep, present);
+    b.push_packed(m->move());
+}
+
+}  // namespace
+
+void attack_counts(const chess::Board& b, uint8_t* out) {
+    SlicedCount w[6], k[6];
+    side_attack_counts<chess::Color::WHITE>(b, w);
+    side_attack_counts<chess::Color::BLACK>(b, k);
+    const bool black = b.sideToMove() == chess::Color::BLACK;
+    const SlicedCount* us = black ? k : w;
+    const SlicedCount* them = black ? w : k;
+    for (int p = 0; p < 6; ++p) {
+        us[p].write(black, out + p * 64);
+        them[p].write(black, out + (6 + p) * 64);
+    }
+}
+
+void xc0h_attacks_inplace(Board& b, uint8_t* out) {
+    history_tokens_inplace(b, out);
+    attack_counts(b.raw_board(), out + HISTORY_WIDTH);
+}
+
+void xc1_inplace(Board& b, uint8_t* out) {
+    const chess::Board& cur = b.raw_board();
+    const chess::Color us = cur.sideToMove();
+    const bool flip = us == chess::Color::BLACK;
+    const int H = static_cast<int>(cur.halfMoveClock());
+
+    using CRSide = chess::Board::CastlingRights::Side;
+    const auto cr = cur.castlingRights();
+    uint8_t cast = 0;
+    cast |= cr.has(us,  CRSide::KING_SIDE)  ? 1 : 0;
+    cast |= cr.has(us,  CRSide::QUEEN_SIDE) ? 2 : 0;
+    cast |= cr.has(~us, CRSide::KING_SIDE)  ? 4 : 0;
+    cast |= cr.has(~us, CRSide::QUEEN_SIDE) ? 8 : 0;
+    const chess::Square ep = cur.enpassantSq();
+    const uint8_t ep_idx = ep == chess::Square::NO_SQ
+        ? 64 : static_cast<uint8_t>(flip ? ep.index() ^ 56 : ep.index());
+
+    attack_counts(cur, out + XC1_PLANES_WIDTH);
+    uint8_t rep = 0, present = 0;
+    xc1_frames(b, 0, H, us, flip, out, rep, present);
+
+    uint8_t* meta = out + XC1_META;
+    meta[0] = static_cast<uint8_t>(std::min(H, 255));
+    meta[1] = ep_idx;
+    meta[2] = static_cast<uint8_t>(rep | (flip ? 1 << 6 : 0));
+    meta[3] = cast;
+    meta[4] = present;
+}
+
+namespace {
+
+// One xc0h frame from bitboards: 6 piece types, then us, them occupancy.
+void ring_frame_tokens(const uint64_t* pc, uint64_t us, uint64_t them, int ep, bool flip,
+                       uint8_t* out) {
+    const int x = flip ? 56 : 0;
+    std::memset(out, 0, 64);
+    for (int p = 0; p < 6; ++p) {
+        for (uint64_t b = pc[p] & us; b; b &= b - 1)
+            out[ctzll_u64(b) ^ x] = static_cast<uint8_t>(p + 1);
+        for (uint64_t b = pc[p] & them; b; b &= b - 1)
+            out[ctzll_u64(b) ^ x] = static_cast<uint8_t>(p + 1 + HT_THEM_BASE);
+    }
+    if (ep != 64) out[ep ^ x] = static_cast<uint8_t>(HT_EP);
+}
+
+uint64_t cur_piece_bb(const chess::Board& b, int pt) {
+    return b.pieces(static_cast<chess::PieceType::underlying>(pt)).getBits();
+}
+
+int ep_index(chess::Square ep) {
+    return ep == chess::Square::NO_SQ ? 64 : ep.index();
+}
+
+}  // namespace
+
+void history_tokens_inplace(Board& b, uint8_t* out) {
+    constexpr int K = HISTORY_K;
+    const int need = static_cast<int>(std::min<size_t>(K - 1, b.history_size()));
+    if (b.ring_frames() < need) {
+        history_tokens_unmake(b, out);
+        return;
+    }
+    const chess::Board& cur = b.raw_board();
+    const chess::Color us_col = cur.sideToMove();
+    const bool white = us_col == chess::Color::WHITE;
+    const bool flip = !white;
+    const int H = static_cast<int>(cur.halfMoveClock());
+    uint8_t* rep = out + K * 64;
+
+    uint64_t pc[6];
+    for (int pt = 0; pt < 6; ++pt) pc[pt] = cur_piece_bb(cur, pt);
+    ring_frame_tokens(pc, cur.us(us_col).getBits(), cur.them(us_col).getBits(),
+                      ep_index(cur.enpassantSq()), flip, out);
+    rep[0] = (H >= 2 && cur.isRepetition(1)) ? 1 : 0;
+    for (int f = 1; f <= need; ++f) {
+        const uint64_t* s = b.ring_frame(f);
+        ring_frame_tokens(s, white ? s[6] : s[7], white ? s[7] : s[6],
+                          ep_index(cur.enpassantBack(f)), flip, out + f * 64);
+        rep[f] = (H >= 2 && f < H && cur.isRepetitionBack(f)) ? 1 : 0;
+    }
+    if (need + 1 < K) {
+        std::memset(out + (need + 1) * 64, HT_PAD, static_cast<size_t>(K - need - 1) * 64);
+        std::memset(rep + need + 1, 0, static_cast<size_t>(K - need - 1));
+    }
+
+    using CRSide = chess::Board::CastlingRights::Side;
+    const auto cr = cur.castlingRights();
+    int cast = 0;
+    cast |= cr.has(us_col,  CRSide::KING_SIDE)  ? 1 : 0;
+    cast |= cr.has(us_col,  CRSide::QUEEN_SIDE) ? 2 : 0;
+    cast |= cr.has(~us_col, CRSide::KING_SIDE)  ? 4 : 0;
+    cast |= cr.has(~us_col, CRSide::QUEEN_SIDE) ? 8 : 0;
+    uint8_t* meta = rep + K;
+    meta[0] = static_cast<uint8_t>(cast);
+    meta[1] = white ? 0 : 1;
+    meta[2] = static_cast<uint8_t>(H);
+}
+
+void xc1_ring(Board& b, uint8_t* out) {
+    constexpr int K = HISTORY_K;
+    const int need = static_cast<int>(std::min<size_t>(K - 1, b.history_size()));
+    if (b.ring_frames() < need) {
+        xc1_inplace(b, out);
+        return;
+    }
+    const chess::Board& cur = b.raw_board();
+    const chess::Color us = cur.sideToMove();
+    const bool white = us == chess::Color::WHITE;
+    const bool flip = !white;
+    const int H = static_cast<int>(cur.halfMoveClock());
+
+    attack_counts(cur, out + XC1_PLANES_WIDTH);
+    uint8_t rep = 0, present = 0;
+    auto planes = [&](const uint64_t* pc, uint64_t usb, uint64_t themb, uint8_t* fr) {
+        for (int p = 0; p < 6; ++p) {
+            uint64_t a = pc[p] & usb, t = pc[p] & themb;
+            if (flip) { a = bswap64(a); t = bswap64(t); }
+            std::memcpy(fr + p * 8, &a, 8);
+            std::memcpy(fr + (6 + p) * 8, &t, 8);
+        }
+    };
+    uint64_t pc[6];
+    for (int pt = 0; pt < 6; ++pt) pc[pt] = cur_piece_bb(cur, pt);
+    planes(pc, cur.us(us).getBits(), cur.them(us).getBits(), out);
+    if (H >= 2 && cur.isRepetition(1)) rep |= 1;
+    for (int f = 1; f <= need; ++f) {
+        const uint64_t* s = b.ring_frame(f);
+        planes(s, white ? s[6] : s[7], white ? s[7] : s[6], out + f * 96);
+        if (H >= 2 && f < H && cur.isRepetitionBack(f)) rep |= static_cast<uint8_t>(1 << f);
+        present |= static_cast<uint8_t>(1 << (f - 1));
+    }
+    if (need + 1 < K)
+        std::memset(out + (need + 1) * 96, 0, static_cast<size_t>(K - need - 1) * 96);
+
+    using CRSide = chess::Board::CastlingRights::Side;
+    const auto cr = cur.castlingRights();
+    uint8_t cast = 0;
+    cast |= cr.has(us,  CRSide::KING_SIDE)  ? 1 : 0;
+    cast |= cr.has(us,  CRSide::QUEEN_SIDE) ? 2 : 0;
+    cast |= cr.has(~us, CRSide::KING_SIDE)  ? 4 : 0;
+    cast |= cr.has(~us, CRSide::QUEEN_SIDE) ? 8 : 0;
+    const chess::Square ep = cur.enpassantSq();
+    uint8_t* meta = out + XC1_META;
+    meta[0] = static_cast<uint8_t>(std::min(H, 255));
+    meta[1] = ep == chess::Square::NO_SQ
+        ? 64 : static_cast<uint8_t>(flip ? ep.index() ^ 56 : ep.index());
+    meta[2] = static_cast<uint8_t>(rep | (flip ? 1 << 6 : 0));
+    meta[3] = cast;
+    meta[4] = present;
+}
+
+size_t leaf_encoding_width(int kind) {
+    switch (kind) {
+        case ENC_XC0H:  return HISTORY_WIDTH;
+        case ENC_XC0HA: return XC0HA_WIDTH;
+        case ENC_XC1:   return XC1_WIDTH;
+        case ENC_XC1_RING:  return XC1_WIDTH;
+        default:        return 0;
+    }
+}
+
+void encode_leaf_row(int kind, Board& b, uint8_t* out) {
+    switch (kind) {
+        case ENC_XC0H:  history_tokens_inplace(b, out); break;
+        case ENC_XC0HA: xc0h_attacks_inplace(b, out); break;
+        case ENC_XC1:   xc1_inplace(b, out); break;
+        case ENC_XC1_RING:  xc1_ring(b, out); break;
+        default: break;
+    }
 }
 
 namespace {

@@ -575,10 +575,17 @@ inline MCTSNode* MCTSNode::kid(const ChildEntry& ce) const noexcept {
 }
 
 // Pops the moves counted in n off b when it goes out of scope.
+// Unmakes the n moves pushed on b; with root set, b then takes root's frame
+// ring, which the unmakes cut short.
 struct WalkUndo {
     backend::Board& b;
     size_t n = 0;
-    ~WalkUndo() { for (; n; --n) b.unmake(); }
+    const backend::Board* root = nullptr;
+    ~WalkUndo() {
+        if (!n) return;
+        for (; n; --n) b.unmake();
+        if (root) b.copy_ring(*root);
+    }
 };
 
 class MCTSTree {
@@ -633,6 +640,13 @@ public:
     // descent and handed out by popped_tokens after pop_pending_to_inflight.
     // Tokens of the i-th node the last pop returned; null if it has none.
     const uint8_t* popped_tokens(size_t i) const;
+
+    // Which row the descent writes per new leaf (backend::LeafEncoding);
+    // popped_tokens serves only ENC_XC0H rows, popped_row any kind.
+    void set_leaf_encoding(int kind);
+    int leaf_encoding() const { return enc_kind_; }
+    size_t leaf_row_width() const { return backend::leaf_encoding_width(enc_kind_); }
+    const uint8_t* popped_row(size_t i) const;
 
     uint32_t epoch() const { return tree_epoch_; }
     uint32_t tree_epoch_ = 1;
@@ -779,6 +793,7 @@ private:
     // the row the last descent wrote, claimed by queue_pending for that leaf
     MCTSNode* enc_leaf_ = nullptr;
     int32_t enc_leaf_row_ = -1;
+    int enc_kind_ = backend::ENC_XC0H;
     std::atomic<uint64_t> orphan_nodes_{0};
 
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
@@ -911,7 +926,7 @@ template <class F> void MCTSTree::with_board(const MCTSNode* n, F&& fn) {
     const MCTSNode* cur = n;
     for (; cur && cur->parent; cur = cur->parent) walk_moves_.push_back(cur->packed_from_parent);
     if (cur != root_) throw std::runtime_error("with_board: node is not in this tree");
-    WalkUndo undo{walk_};
+    WalkUndo undo{walk_, 0, &root_board_};
     for (size_t i = walk_moves_.size(); i-- > 0;) {
         walk_.push_packed(walk_moves_[i]);
         ++undo.n;

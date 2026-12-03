@@ -59,6 +59,22 @@ static py::array_t<int16_t> history_tokens_py(const backend::Board& b, int K) {
     return out;
 }
 
+// one leaf-encoding row for b as np.uint8 (leaf_encoding_width(kind),)
+static py::array_t<uint8_t> leaf_row_py(const backend::Board& b, int kind) {
+    const size_t w = backend::leaf_encoding_width(kind);
+    if (w == 0) throw std::invalid_argument("leaf_row: unknown kind");
+    py::array_t<uint8_t> out({ static_cast<py::ssize_t>(w) });
+    backend::Board tmp = b;
+    backend::encode_leaf_row(kind, tmp, out.mutable_data());
+    return out;
+}
+
+static py::array_t<uint8_t> attack_counts_py(const backend::Board& b) {
+    py::array_t<uint8_t> out({ static_cast<py::ssize_t>(12), static_cast<py::ssize_t>(64) });
+    backend::attack_counts(b.raw_board(), out.mutable_data());
+    return out;
+}
+
 // wrapper returning np.uint8 array of shape (1858,) -- debug/inspection only
 std::vector<uint8_t> legal_move_mask_py(const backend::Board &b) {
     auto lm = b.legal_move_mask();
@@ -210,6 +226,54 @@ public:
         }
 
         return py::make_tuple(keys_np, tokens_np);
+    }
+
+    // Drain all pending nodes as the trees' leaf rows (set_leaf_encoding).
+    // Returns (keys_np[N] uint64, rows_np[N, W] uint8); every tree must use
+    // the same encoding. Leaves without a descent row are encoded here.
+    py::tuple get_all_leaf_rows() {
+        struct Entry { MCTSNode* node; MCTSTree* tree; const uint8_t* row; };
+        std::vector<Entry> entries;
+        entries.reserve(trees_.size() * 16);
+        int kind = -1;
+
+        for (auto& obj : trees_) {
+            MCTSTree& tree = obj.cast<MCTSTree&>();
+            if (kind < 0) kind = tree.leaf_encoding();
+            if (tree.leaf_encoding() != kind)
+                throw std::runtime_error("get_all_leaf_rows: mixed leaf encodings");
+            std::vector<MCTSNode*> nodes = tree.pop_pending_to_inflight();
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (!nodes[i]) continue;
+                entries.push_back({nodes[i], &tree, tree.popped_row(i)});
+            }
+        }
+
+        const size_t w = backend::leaf_encoding_width(kind);
+        if (kind >= 0 && w == 0)
+            throw std::runtime_error("get_all_leaf_rows: trees write no rows");
+        const py::ssize_t N = static_cast<py::ssize_t>(entries.size());
+        py::array_t<uint64_t> keys_np({N});
+        py::array_t<uint8_t>  rows_np({N, static_cast<py::ssize_t>(w)});
+        uint64_t* k = keys_np.mutable_data();
+        uint8_t* r = rows_np.mutable_data();
+
+        for (py::ssize_t i = 0; i < N; ++i) {
+            const Entry& e = entries[i];
+            uint8_t* dst = r + i * w;
+            if (e.row && e.node->zobrist) {
+                k[i] = e.node->zobrist;
+                std::memcpy(dst, e.row, w);
+                continue;
+            }
+            e.tree->with_board(e.node, [&](const backend::Board& bd) {
+                k[i] = leaf_key(*e.tree, e.node, bd);
+                backend::Board tmp = bd;
+                backend::encode_leaf_row(kind, tmp, dst);
+            });
+        }
+
+        return py::make_tuple(keys_np, rows_np);
     }
 
     void resolve_all_inflight() {
@@ -398,6 +462,11 @@ PYBIND11_MODULE(_core, m) {
                "Return a (64,) int16 NumPy array of token ids (STM-made-white canonical).\n"
                "This is the 1D token encoding alternative to stacked_planes and takes no arguments.")
 
+          .def("leaf_row", &leaf_row_py, py::arg("kind"),
+               "One leaf-encoding row as a uint8 array: LEAF_XC0H (history tokens),\n"
+               "LEAF_XC0HA (history tokens + attack counts) or LEAF_XC1.")
+          .def("attack_counts", &attack_counts_py,
+               "(12, 64) uint8 attack counts, current-STM orientation: us P..K, them P..K.")
           .def("history_tokens", &history_tokens_py, py::arg("K") = 6,
                "Return a (K*64 + K + 3,) int16 array: K frames of 64 slim tokens\n"
                "(frame 0 = current, rest = history, current-STM orientation, bare king,\n"
@@ -610,6 +679,12 @@ PYBIND11_MODULE(_core, m) {
                py::arg("n_new"), py::arg("n_fastpath") = 0,
                "Collect up to n_new fresh leaves, fill the tree's pending queue, and return counts.")
           
+          .def("set_leaf_encoding", &MCTSTree::set_leaf_encoding, py::arg("kind"),
+               "Row each new leaf's descent writes: LEAF_XC0H (default), LEAF_XC0HA,\n"
+               "LEAF_XC1 or LEAF_NONE. Only with no leaves pending or in flight.")
+          .def_property_readonly("leaf_encoding", &MCTSTree::leaf_encoding)
+          .def_property_readonly("leaf_row_width", &MCTSTree::leaf_row_width)
+
           .def("pending_encoded", [](MCTSTree& t, int nplanes) {
                py::list out;
                std::vector<MCTSNode*> nodes = t.pop_pending_to_inflight();
@@ -876,6 +951,9 @@ PYBIND11_MODULE(_core, m) {
           .def("get_all_history_tokens", &MCTSForest::get_all_history_tokens,
                "Drain pending from all trees. Returns (keys_np[N] uint64, "
                "tokens_np[N, HISTORY_K*65+3] int16), HISTORY_K = 6.")
+          .def("get_all_leaf_rows", &MCTSForest::get_all_leaf_rows,
+               "Drain pending from all trees as their leaf rows. Returns "
+               "(keys_np[N] uint64, rows_np[N, leaf_row_width] uint8).")
           .def("resolve_all_inflight", &MCTSForest::resolve_all_inflight,
                "Call resolve_inflight() on all registered trees.")
           .def("__len__", &MCTSForest::size);
@@ -1081,6 +1159,12 @@ PYBIND11_MODULE(_core, m) {
           }, py::arg("board"), py::arg("wdl_white_pov"), py::arg("raw_priors"),
              "search_context_features of a root expanded with these {uci: raw prior}.");
 
+          m.attr("LEAF_XC0H") = static_cast<int>(backend::ENC_XC0H);
+          m.attr("LEAF_XC0HA") = static_cast<int>(backend::ENC_XC0HA);
+          m.attr("LEAF_XC1") = static_cast<int>(backend::ENC_XC1);
+          m.attr("LEAF_NONE") = static_cast<int>(backend::ENC_NONE);
+          m.attr("XC0HA_WIDTH") = backend::XC0HA_WIDTH;
+          m.attr("XC1_WIDTH") = backend::XC1_WIDTH;
           m.attr("CTRL_FEATURE_VERSION") = std::string(CTRL_FEATURE_VERSION);
           m.attr("CTRL_CHECK_EVERY") = CTRL_CHECK_EVERY;
           m.attr("CTRL_RULES") = std::map<int, std::string>{

@@ -2446,6 +2446,22 @@ class Board {
         return false;
     }
 
+    // isRepetition(1) as it would read f plies back, with no unmake. f must not
+    // exceed prevStatesSize().
+    [[nodiscard]] bool isRepetitionBack(int f) const noexcept {
+        const int size = static_cast<int>(prev_states_.size()) - f;
+        const U64 key = f ? prev_states_[size].hash : key_;
+        const int hfm = f ? prev_states_[size].half_moves : hfm_;
+        for (int i = size - 2; i >= 0 && i >= size - hfm - 1; i -= 2)
+            if (prev_states_[i].hash == key) return true;
+        return false;
+    }
+
+    // En passant square of the position f >= 1 plies back.
+    [[nodiscard]] Square enpassantBack(int f) const noexcept {
+        return prev_states_[prev_states_.size() - f].enpassant;
+    }
+
     // Number of PRIOR occurrences of the current position within the halfmove
     // window (same scan/cost as isRepetition, no early-out at a threshold).
     // 0 = first time, 1 = twofold, 2 = threefold. Capped at 3: once three prior

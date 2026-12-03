@@ -662,7 +662,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     }
 
     // walk_ follows the descent; undo takes it back to the root on return
-    WalkUndo undo{walk_};
+    WalkUndo undo{walk_, 0, &root_board_};
     enc_leaf_ = nullptr;
 
     // push start and mark a visit atomically
@@ -831,11 +831,17 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     // if here, needs full preds, send to GPU. walk_ is at the leaf, so its
     // history tokens are written now for the batch gather.
     cc.tag = CollectTag::NEW_LEAF;
-    if (!node->is_pending) {
+    if (!node->is_pending && enc_kind_ == backend::ENC_XC0H) {
         constexpr size_t w = backend::HISTORY_WIDTH;
         enc_leaf_row_ = static_cast<int32_t>(enc_rows_.size() / w);
         enc_rows_.resize(enc_rows_.size() + w);
         backend::history_tokens_inplace(walk_, enc_rows_.data() + enc_leaf_row_ * w);
+        enc_leaf_ = node;
+    } else if (!node->is_pending && enc_kind_ != backend::ENC_NONE) {
+        const size_t w = leaf_row_width();
+        enc_leaf_row_ = static_cast<int32_t>(enc_rows_.size() / w);
+        enc_rows_.resize(enc_rows_.size() + w);
+        backend::encode_leaf_row(enc_kind_, walk_, enc_rows_.data() + enc_leaf_row_ * w);
         enc_leaf_ = node;
     }
     return cc;
@@ -1455,8 +1461,26 @@ uint64_t MCTSTree::queue_pending(MCTSNode* n) {
 }
 
 const uint8_t* MCTSTree::popped_tokens(size_t i) const {
+    if (enc_kind_ != backend::ENC_XC0H) return nullptr;
     if (i >= popped_rows_.size() || popped_rows_[i] < 0) return nullptr;
     return enc_popped_.data() + popped_rows_[i] * backend::HISTORY_WIDTH;
+}
+
+const uint8_t* MCTSTree::popped_row(size_t i) const {
+    if (i >= popped_rows_.size() || popped_rows_[i] < 0) return nullptr;
+    return enc_popped_.data() + popped_rows_[i] * leaf_row_width();
+}
+
+void MCTSTree::set_leaf_encoding(int kind) {
+    if (backend::leaf_encoding_width(kind) == 0 && kind != backend::ENC_NONE)
+        throw std::invalid_argument("set_leaf_encoding: unknown kind");
+    if (!pending_nodes_.empty() || !inflight_nodes_.empty())
+        throw std::runtime_error("set_leaf_encoding: leaves in flight");
+    enc_kind_ = kind;
+    enc_rows_.clear();
+    enc_popped_.clear();
+    popped_rows_.clear();
+    enc_leaf_ = nullptr;
 }
 
 void MCTSTree::resolve_inflight() {

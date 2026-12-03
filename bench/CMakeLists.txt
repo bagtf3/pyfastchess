@@ -49,3 +49,24 @@ if (MSVC)
 endif()
 add_custom_command(TARGET mcts_bench POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${ORT_ROOT}/lib/onnxruntime.dll" $<TARGET_FILE_DIR:mcts_bench>)
+
+# Leaf encoder bench: encoders alone and in tree search
+add_executable(encoding_bench
+    ${CMAKE_CURRENT_SOURCE_DIR}/encoding_bench.cpp
+    ${PFC_ROOT}/src/backend.cpp
+    ${PFC_ROOT}/src/mcts.cpp
+    ${PFC_ROOT}/src/cache.cpp
+    ${PFC_ROOT}/src/singleton_registry.cpp
+    ${PFC_ROOT}/src/controller.cpp
+    ${PFC_ROOT}/src/scout.cpp
+    ${PFC_ROOT}/src/mate_tt.cpp
+)
+target_include_directories(encoding_bench PRIVATE
+    ${PFC_ROOT}/vendor ${PFC_ROOT}/src "${ORT_ROOT}/include")
+target_link_libraries(encoding_bench PRIVATE "${ORT_ROOT}/lib/onnxruntime.lib")
+target_compile_features(encoding_bench PRIVATE cxx_std_17)
+if (MSVC)
+  target_compile_options(encoding_bench PRIVATE /permissive- /Zc:__cplusplus /arch:AVX2)
+endif()
+add_custom_command(TARGET encoding_bench POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${ORT_ROOT}/lib/onnxruntime.dll" $<TARGET_FILE_DIR:encoding_bench>)

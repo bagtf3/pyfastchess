@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <array>
 #include <tuple>
 #include <stdexcept>
 #include <cstdint>
@@ -50,9 +51,49 @@ constexpr size_t HISTORY_WIDTH = static_cast<size_t>(HISTORY_K) * 65 + 3;
 
 // board_to_history_tokens(b, HISTORY_K) as uint8, which holds every value
 // (tokens 0..14, flags 0/1, castling 0..15, side 0/1, halfmove clock 0..255),
-// written to out. Reads the history frames by unmaking b in place; b ends as
-// it started.
+// written to out. History frames come from b's frame ring and stored states;
+// when the ring holds fewer frames than the history, from
+// history_tokens_unmake. b ends as it started.
 void history_tokens_inplace(Board& b, uint8_t* out);
+// The same output, reading history frames by unmaking b in place.
+void history_tokens_unmake(Board& b, uint8_t* out);
+
+// Attack counts, current-STM orientation: 12 maps of 64 u8, [us P,N,B,R,Q,K,
+// them P,N,B,R,Q,K], each square's count of that side's pieces of that type
+// attacking it. Sliders stop at the first piece; a piece pinned to its own
+// king attacks only along the pin line.
+constexpr size_t ATTACK_WIDTH = 12 * 64;
+void attack_counts(const chess::Board& b, uint8_t* out);
+
+// History tokens (HISTORY_WIDTH) then attack_counts (ATTACK_WIDTH).
+constexpr size_t XC0HA_WIDTH = HISTORY_WIDTH + ATTACK_WIDTH;
+void xc0h_attacks_inplace(Board& b, uint8_t* out);
+
+// xc1: bit-plane history plus attack counts, all u8.
+//   [0, 576)       HISTORY_K frames x 12 bitboards (us P..K, them P..K), current-STM
+//                  orientation, 8 bytes each, byte r = rank r, bit f = file f.
+//                  A missing frame is all zero.
+//   [576, 1344)    attack_counts
+//   [1344]         halfmove clock
+//   [1345]         en passant square (STM orientation), 64 = none
+//   [1346]         bits 0..5 repetition flag per frame, bit 6 side to move (1 = black)
+//   [1347]         castling: us_OO | us_OOO<<1 | them_OO<<2 | them_OOO<<3
+//   [1348]         bits 0..4: history frames 1..5 present
+constexpr size_t XC1_PLANES_WIDTH = static_cast<size_t>(HISTORY_K) * 12 * 8;
+constexpr size_t XC1_META = XC1_PLANES_WIDTH + ATTACK_WIDTH;
+constexpr size_t XC1_WIDTH = XC1_META + 5;
+void xc1_inplace(Board& b, uint8_t* out);
+
+// Leaf row encoders the tree can write during a descent.
+enum LeafEncoding : int { ENC_XC0H = 0, ENC_XC0HA = 1, ENC_XC1 = 2, ENC_NONE = 3,
+                         ENC_XC1_RING = 4 };
+
+// xc1_inplace output, history frames read from b's ring and stored states;
+// when the ring holds fewer frames than the history, from xc1_inplace.
+void xc1_ring(Board& b, uint8_t* out);
+size_t leaf_encoding_width(int kind);
+// Writes kind's row for b to out; b ends as it started.
+void encode_leaf_row(int kind, Board& b, uint8_t* out);
 
 static constexpr size_t MOVE_TO_BASE = 64;           // base 64 dest squares
 static constexpr size_t NUM_UNDERPROMOS = 3;         // LC0 promo region: Q, R, B (knight = bare move)
@@ -140,6 +181,19 @@ public:
     std::vector<std::string> history_uci() const;
     void clear_history();
 
+    // History frames 1..ring_frames() are held in the ring; an unmake drops
+    // the oldest, so after one the ring may hold fewer than the history.
+    static constexpr int RING_FRAMES = 5;
+    int ring_frames() const noexcept {
+        return static_cast<int>(std::min<size_t>(ring_n_, history_.size()));
+    }
+    // frame f in 1..ring_frames(): 6 piece-type bitboards, white, black
+    const uint64_t* ring_frame(int f) const noexcept {
+        return ring_[(ply_ - static_cast<size_t>(f)) % RING_FRAMES].data();
+    }
+    // o's ring, for a board in o's position (the walk board back at the root)
+    void copy_ring(const Board& o) noexcept { ring_ = o.ring_; ring_n_ = o.ring_n_; }
+
     // Plies pushed onto this board. Survives prepare_for_push, unlike
     // history_size(), so it stays valid on trimmed search-tree boards.
     size_t game_ply() const { return ply_; }
@@ -219,6 +273,12 @@ private:
     chess::Board board_{};
     std::vector<chess::Move> history_;
     size_t ply_ = 0;
+
+    // The last RING_FRAMES positions before this one, saved by each push:
+    // the 6 piece-type bitboards then white, black occupancy.
+    std::array<std::array<uint64_t, 8>, RING_FRAMES> ring_{};
+    uint8_t ring_n_ = 0;
+    void ring_save() noexcept;
 };
 
 // Deepest frame count any encoder unmakes back through (the 8-frame lc0 stack
