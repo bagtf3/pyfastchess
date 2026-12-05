@@ -14,19 +14,19 @@
 
 // Process-global singletons used by MCTS.
 //
-// priors_cache()      FlatCache, 2^21 slots, 8-way, two-choice.
+// priors_cache()      FlatCache, 8-way, two-choice (size in priors_cache()).
 //                     Stores the top FLAT_K raw priors + tail mass, the NN WDL
 //                     and the search blend, keyed by the salted cache key.
 //                     Persists for the whole session; shared across all trees
 //                     in this process. Written by apply_result on first NN
 //                     resolution; the blend by update_cache_wdl_every.
 //
-// mate_tt()           Fixed-size 2-way MateTT, 262k buckets x 2 slots = 16 MB.
+// mate_tt()           Fixed-size 2-way MateTT.
 //                     Stores proven bounds and mate_scout disproofs keyed by
 //                     full 64-bit cache_key + 64-bit proof_sig. Survives
 //                     priors_cache_clear() (retrains) and advance_root.
 //
-// raw_policy_cache()  RawPolicyCache, 48k capacity, deque eviction.
+// raw_policy_cache()  RawPolicyCache, deque eviction.
 //                     Mailbox for NN inference results: Python writes raw outputs
 //                     (1858-float policy + WDL probs STM-POV) here after each batch;
 //                     C++ drains it during resolve_inflight / collect_one_leaf_tagged.
@@ -88,13 +88,13 @@ private:
     std::unordered_map<uint64_t, RawEntry> map_;
     std::deque<uint64_t> order_;
     size_t evictions_{0};
-    void evict_if_needed_unlocked();
+    void evict_if_needed();
 };
 
 // ---------------- Singletons accessors ----------------
-FlatCache& priors_cache();      // flat set-associative cache, 2^21 slots
-RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox, 48k capacity
-MateTT& mate_tt();              // 2-way MateTT, 524k slots (16 MB)
+FlatCache& priors_cache();      // flat set-associative priors cache
+RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox
+MateTT& mate_tt();              // 2-way MateTT
 
 // Convenience wrappers for stats/clear (useful to expose to python)
 CacheStats priors_cache_stats();

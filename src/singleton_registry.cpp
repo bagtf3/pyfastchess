@@ -9,7 +9,7 @@ RawPolicyCache::RawPolicyCache(size_t capacity)
     map_.reserve(std::min<size_t>(capacity, 4288));
 }
 
-void RawPolicyCache::evict_if_needed_unlocked() {
+void RawPolicyCache::evict_if_needed() {
     while (map_.size() > capacity_) {
         if (order_.empty()) break;
         uint64_t old = order_.front();
@@ -48,7 +48,7 @@ void RawPolicyCache::bulk_insert(
         }
     }
     // once per batch, not once per item
-    evict_if_needed_unlocked();
+    evict_if_needed();
 }
 
 const RawEntry* RawPolicyCache::lookup(uint64_t key) const {

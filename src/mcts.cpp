@@ -631,7 +631,7 @@ void MCTSTree::apply_params(const SearchParams& p) {
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
     qdelta_d_ = 1.0f - qdelta_a_;
 
-    if (contempt_changed && root_) latch_contempt_nolock();
+    if (contempt_changed && root_) latch_contempt();
 
     // A raised sims_max resumes a search that stopped "full"
     const int root_n = root_ ? root_->visit_count() : 0;
@@ -781,7 +781,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         scout_leaf(node, key, walk_, scout_limits(), tte);
 
         if (node == root_ && params_.noise_on_ && !noise_added_) {
-            apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
+            apply_root_noise(params_.dirichlet_eps, params_.dirichlet_alpha);
             noise_added_ = true;
         }
 
@@ -928,7 +928,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
             const int root_n = root_->visit_count();
             if (root_n >= ctrl_next_boundary_) {
                 ctrl_next_boundary_ += CTRL_CHECK_EVERY;
-                ctrl_check_in_nolock(root_n);
+                ctrl_check_in(root_n);
                 at_check_in = true;
             }
             if (!es_tripped_ && root_n >= params_.sims_max) {
@@ -1000,7 +1000,7 @@ void MCTSTree::apply_result(
         node->ordered_children[i].raw_prior = move_priors[i].raw_prior;
     set_search_priors(node->ordered_children.begin(), n);
 
-    // stable-sort in-place by fudged prior descending; the priors-cache write
+    // stable-sort in-place by search prior descending; the priors-cache write
     // below stores the raw priors in the same order.
     uint16_t perm[256];
     for (size_t i = 0; i < n; ++i) perm[i] = static_cast<uint16_t>(i);
@@ -1046,11 +1046,11 @@ void MCTSTree::apply_result(
 
     // auto-apply Dirichlet noise when root gets its first priors (after cache write)
     if (node == root_ && params_.noise_on_ && !noise_added_) {
-        apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
+        apply_root_noise(params_.dirichlet_eps, params_.dirichlet_alpha);
         noise_added_ = true;
     }
 
-    back_up_along_path_nolock(node, wdl_white_pov);
+    back_up_along_path(node, wdl_white_pov);
 }
 
 // Qmm values are white-POV: white to move wants higher, black lower.
@@ -1133,15 +1133,8 @@ void MCTSTree::on_qmm_new_best(MCTSNode* n) {
     n->qmm_force_packed = n->Qmm_best_packed;
 }
 
-// Public wrapper: acquires the lock and delegates to the nolock variant.
-void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
-    if (!leaf) return;
-
-    back_up_along_path_nolock(leaf, wdl);
-}
-
 //  Accumulates p_win/p_draw/p_loss and recomputes Q.
-void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
+void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
     if (!leaf) return;
 
     // raw throughout; vscale applies only at selection (select_q). The leaf
@@ -1182,7 +1175,7 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
             if (old_owner && n->Qmm_best_packed != old_owner) on_qmm_new_best(n);
         }
 
-        if (n == root_ && !contempt_latched_) latch_contempt_nolock();
+        if (n == root_ && !contempt_latched_) latch_contempt();
 
         MCTSNode* p = n->parent;
         if (!p) continue;  // root: skip parent-dependent updates
@@ -1266,7 +1259,7 @@ static void fill_uniform_children(
     node->children_have_priors = false;
 }
 
-void MCTSTree::expand_with_uniform_priors_nolock(MCTSNode* node, const backend::Board& b) {
+void MCTSTree::expand_with_uniform_priors(MCTSNode* node, const backend::Board& b) {
     if (!node) return;
     chess::Movelist ml;
     chess::movegen::legalmoves(ml, b.raw_board());
@@ -1339,7 +1332,7 @@ bool MCTSTree::expand_from_cache(MCTSNode* node, const FlatEntry& e,
     return true;
 }
 
-void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {
+void MCTSTree::apply_root_noise(float eps, float alpha) {
     if (eps <= 0.0f || alpha <= 0.0f) return;
 
     MCTSNode* r = root_;
@@ -1353,7 +1346,7 @@ void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {
     else if (ply <= 12) eps = std::min(1.5f * eps, 1.0f);
 
     if (!r->is_expanded) {
-        expand_with_uniform_priors_nolock(r, root_board());
+        expand_with_uniform_priors(r, root_board());
     }
 
     const size_t n = r->ordered_children.size();
@@ -1438,7 +1431,7 @@ void MCTSTree::seed_new_root_plus_one() {
 
 void MCTSTree::add_root_dirichlet_noise(float eps, float alpha) {
     if (eps <= 0.0f || alpha <= 0.0f) return;
-    apply_root_noise_nolock(eps, alpha);
+    apply_root_noise(eps, alpha);
     noise_added_ = true;
 }
 
@@ -1446,7 +1439,7 @@ void MCTSTree::add_root_dirichlet_noise(float eps, float alpha) {
 // until the root moves. Until then direction and strength stay zero, so
 // selection is neutral, and backprop retries on each root update. Completed
 // results are counted from the WDL sums: visit_count includes in-flight sims.
-bool MCTSTree::latch_contempt_nolock() {
+bool MCTSTree::latch_contempt() {
     contempt_dir_ = 0.0f;
     contempt_t_ = 0.0f;
     MCTSNode* r = root_;
@@ -1742,7 +1735,7 @@ void MCTSTree::filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch
 }
 
 // Per-move search state, cleared once advance_root knows the move is good.
-void MCTSTree::start_new_move_nolock() {
+void MCTSTree::start_new_move() {
     last_path_.clear();
     last_path_kind_.clear();
     enc_leaf_ = nullptr;
@@ -1768,7 +1761,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
              ++it) {
             if (it->packed_move != mv_packed || !it->body) continue;
 
-            start_new_move_nolock();
+            start_new_move();
             // the rest of the old tree stays in the pools, dead, until a
             // compaction or the next fresh root
             MCTSNode* new_root = old_root->kid(*it);
@@ -1785,14 +1778,14 @@ bool MCTSTree::advance_root(const std::string& mv) {
             if (pools_.bodies_used() > TreePools::kBodyBlock &&
                 pools_.bodies_used() > kCompactFactor * std::max(1, root_->visit_count()))
                 compact_pools();
-            latch_contempt_nolock();
+            latch_contempt();
 
             // promoted children were depth-2 and carry no EMA history
             seed_new_root_plus_one();
 
             // reused subtree already has priors — apply noise now
             if (root_->children_have_priors && params_.noise_on_) {
-                apply_root_noise_nolock(params_.dirichlet_eps, params_.dirichlet_alpha);
+                apply_root_noise(params_.dirichlet_eps, params_.dirichlet_alpha);
                 noise_added_ = true;
             }
 
@@ -1807,7 +1800,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     nb.prepare_for_push(std::max<size_t>(
         static_cast<size_t>(nb.halfmove_clock()) + 2, backend::HISTORY_FLOOR));
     if (!nb.push_uci(mv)) return false;
-    start_new_move_nolock();
+    start_new_move();
 
     tree_epoch_ += 1;
     pending_nodes_.clear();
@@ -1817,7 +1810,7 @@ bool MCTSTree::advance_root(const std::string& mv) {
     pools_.reset();
     make_root(nb);
     walk_ = nb;
-    latch_contempt_nolock();   // fresh root: resets to neutral until warmed up
+    latch_contempt();   // fresh root: resets to neutral until warmed up
     return true;
 }
 
@@ -2198,11 +2191,11 @@ CheckInFeatures MCTSTree::search_check_in_features() {
     if (r && !r->sharp_tagged) r->tag_sharp_children(root_board().raw_board());
     LeaderStep step;
     const CheckInFeatures f = build_check_in_features(step);
-    commit_check_in_nolock(step);
+    commit_check_in(step);
     return f;
 }
 
-void MCTSTree::commit_check_in_nolock(const LeaderStep& step) {
+void MCTSTree::commit_check_in(const LeaderStep& step) {
     if (step.leader) {
         ctrl_.leader = step.leader;
         ctrl_.leader_run = step.run;
@@ -2288,7 +2281,7 @@ void MCTSTree::ctrl_raise_sims_max(int extra) {
     }
 }
 
-void MCTSTree::ctrl_lock_nolock(uint16_t leader, float qual, float q, float d) {
+void MCTSTree::ctrl_lock(uint16_t leader, float qual, float q, float d) {
     const float bar = params_.ctrl_ext_q0 -
         std::max(0.0f, std::fabs(q) - params_.ctrl_ext_absq0) * params_.ctrl_ext_slope;
     if (ctrl_ext_ < params_.ctrl_ext_max && params_.ctrl_ext_sims > 0 &&
@@ -2305,7 +2298,7 @@ void MCTSTree::ctrl_lock_nolock(uint16_t leader, float qual, float q, float d) {
     ctrl_trip("lock", CTRL_RULE_LOCK);
 }
 
-void MCTSTree::ctrl_check_in_nolock(int root_n) {
+void MCTSTree::ctrl_check_in(int root_n) {
     const ControllerModel* model = controller_model();
     if (!model) throw std::runtime_error("search controller: model unloaded mid-search");
     const auto t0 = std::chrono::steady_clock::now();
@@ -2317,7 +2310,7 @@ void MCTSTree::ctrl_check_in_nolock(int root_n) {
     }
     LeaderStep step;
     const CheckInFeatures f = build_check_in_features(step);
-    commit_check_in_nolock(step);
+    commit_check_in(step);
     const auto probs = ctrl_state_.step(*model, f.data());
     const float stab = probs[0], qual = probs[1];
     float q, d;
@@ -2352,7 +2345,7 @@ void MCTSTree::ctrl_check_in_nolock(int root_n) {
     // exact dominance against sims_max; at sims_max every lead counts and a
     // tie is a stop point too
     if (lead > params_.sims_max - root_n || root_n >= params_.sims_max) {
-        ctrl_lock_nolock(leader, qual, q, d);
+        ctrl_lock(leader, qual, q, d);
         ctrl_sum_.ext = ctrl_ext_;
         ctrl_sum_.rejected = ctrl_rejected_;
     }

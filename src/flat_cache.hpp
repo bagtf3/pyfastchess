@@ -58,6 +58,9 @@ public:
     // moves / raw priors sorted by prior, descending; n_legal of them
     void insert(uint64_t key, const WDL& nn, const uint16_t* moves,
                 const float* raw_priors, int n_legal);
+    // Folds a search result (white-POV WDL backed up over n visits) into the
+    // entry's blend: blend += alpha * (search - blend), seeded from the NN WDL.
+    // Written only when n beats the last write's n (clamped to u16).
     BlendResult update_blend(uint64_t key, const WDL& search, uint32_t n, float alpha);
     void clear();
 
@@ -101,21 +104,3 @@ private:
     ptrdiff_t free_slot(size_t b) const;
     ptrdiff_t oldest(size_t b, ptrdiff_t best) const;
 };
-
-// One op stream replayed through the current LRU Cache (impl 0) or a
-// FlatCache (impl 1), both fresh local instances, timed in C++. ops:
-// CB_PROBE = lookup, then on a hit lay out every legal move's prior as an
-// expansion would (flat: fudge from raw, tail moves found by a from/to
-// bitset over the legal list), or on a miss build and insert the entry as
-// an NN result would; CB_BLEND = update_blend; CB_CLEAR = clear.
-constexpr uint8_t CB_PROBE = 0, CB_BLEND = 1, CB_CLEAR = 2;
-
-struct CacheBenchResult {
-    double ns = 0.0;
-    uint64_t hits = 0, misses = 0, blend_writes = 0, evictions = 0;
-    double checksum = 0.0;
-};
-
-CacheBenchResult cache_bench(const uint8_t* ops, const uint64_t* keys,
-                             const uint8_t* n_legal, size_t n, int impl,
-                             size_t capacity, int ways, bool two_choice);

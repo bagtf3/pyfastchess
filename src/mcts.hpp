@@ -197,7 +197,7 @@ struct ChildDetail {
     float Qema = 0.0f;
     float Qdelta_sign = 0.0f;
     float prior = 0.0f;
-    float raw_prior = 0.0f;  // bare NN softmax, no noise or fudging
+    float raw_prior = 0.0f;  // bare NN softmax, before set_search_priors and noise
     float U = 0.0f;
     bool  is_terminal = false;
     float value = 0.0f;
@@ -401,8 +401,8 @@ struct MCTSNode {
     struct ChildEntry {
         NodeStats s;                // the child's stats, created or not
         uint16_t packed_move = 0;   // chess-space; feeds makeMove with no parsing
-        f16 prior;                  // fudged prior (post uniform_eps, floors, clip)
-        f16 raw_prior;              // raw softmax prior (post softmax, pre fudging)
+        f16 prior;                  // search prior (set_search_priors, then root noise)
+        f16 raw_prior;              // raw softmax prior
         uint8_t penalty = 0;        // selections left that take the penalty
         uint8_t spare = 0;
         uint32_t body = 0;          // the child's id in the tree's pools; 0 = not created
@@ -676,7 +676,7 @@ public:
     // walk board and popped after. n must be in this tree.
     template <class F> void with_board(const MCTSNode* n, F&& fn);
 
-    // Add Dirichlet noise to root priors (thread-safe); uses given eps/alpha directly
+    // Add Dirichlet noise to root priors; uses given eps/alpha directly
     void add_root_dirichlet_noise(float eps = 0.25f, float alpha = 0.1f);
     bool advance_root(const std::string& move_uci);
 
@@ -775,7 +775,7 @@ private:
     MCTSNode* root_ = nullptr;  // in pools_
     // A fresh root at b in pools_, with stats reset.
     void make_root(const backend::Board& b);
-    void start_new_move_nolock();
+    void start_new_move();
     // Copies the subtree under root_ into fresh pools, so a reused tree drops
     // the dead nodes of the moves it left behind.
     void compact_pools();
@@ -828,7 +828,7 @@ private:
     float contempt_dir_     = 0.0f;  // white-POV sign of the side the root favours
     float contempt_t_       = 0.0f;  // ramp factor latched from root |Q|
     bool  contempt_latched_ = false;
-    bool latch_contempt_nolock();
+    bool latch_contempt();
 
     // EMA alpha / decay from the *_span params, set by apply_params
     float qema_a_ = 0.0f, qema_d_ = 1.0f;
@@ -860,7 +860,7 @@ private:
     ControllerTrack ctrl_;
     CheckInFeatures build_check_in_features(LeaderStep& step) const;
     // advances ctrl_ past one check-in
-    void commit_check_in_nolock(const LeaderStep& step);
+    void commit_check_in(const LeaderStep& step);
 
     // Search-controller state for this search, reset by reset_early_stop.
     ControllerState ctrl_state_;
@@ -873,9 +873,9 @@ private:
     std::vector<CtrlRow> ctrl_rows_;
     CtrlSummary ctrl_sum_;
     SearchContextFeatures ctrl_context_{};
-    void ctrl_check_in_nolock(int root_n);
+    void ctrl_check_in(int root_n);
     // a lock (or sims_max): accept, extend once, or take the emergency extension
-    void ctrl_lock_nolock(uint16_t leader, float qual, float q, float d);
+    void ctrl_lock(uint16_t leader, float qual, float q, float d);
     void ctrl_raise_sims_max(int extra);
     // STM-POV root value from the raw WDL sums, so vscale never enters it
     void root_value_unscaled(float& q, float& d) const;
@@ -891,11 +891,10 @@ private:
 
     // Backprop WDL along path (white-POV). Updates p_win/p_draw/p_loss and recomputes Q.
     // Visit increments happen during selection-time; backprop DOES NOT modify N.
-    void back_up_along_path(MCTSNode* leaf, WDL wdl);           // locks internally
-    void back_up_along_path_nolock(MCTSNode* leaf, WDL wdl);
+    void back_up_along_path(MCTSNode* leaf, WDL wdl);
 
     // b is node's position
-    void expand_with_uniform_priors_nolock(MCTSNode* node, const backend::Board& b);
+    void expand_with_uniform_priors(MCTSNode* node, const backend::Board& b);
     // Expand from an already-generated movelist (skips a redundant movegen).
     void expand_with_uniform_priors(MCTSNode* node, const backend::Board& b,
                                     const chess::Movelist& ml);
@@ -909,8 +908,8 @@ private:
     // each child's search prior from its raw prior and this tree's params
     void set_search_priors(MCTSNode::ChildEntry* run, size_t n) const;
 
-    // Noise internals (no lock, caller must ensure safety)
-    void apply_root_noise_nolock(float eps, float alpha);
+    // Noise internals
+    void apply_root_noise(float eps, float alpha);
 
     // Re-sort a node's children by visit count as it crosses each of
     // tree_resort_thresholds. Tiered so long searches (validation runs at high

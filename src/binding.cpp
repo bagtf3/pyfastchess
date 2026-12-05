@@ -1060,30 +1060,6 @@ PYBIND11_MODULE(_core, m) {
           });
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
-          m.def("cache_bench", [](py::array_t<uint8_t, py::array::c_style | py::array::forcecast> ops,
-                                  py::array_t<uint64_t, py::array::c_style | py::array::forcecast> keys,
-                                  py::array_t<uint8_t, py::array::c_style | py::array::forcecast> n_legal,
-                                  const std::string& impl, size_t capacity, int ways,
-                                  bool two_choice) {
-               const size_t n = static_cast<size_t>(ops.size());
-               if (keys.size() != ops.size() || n_legal.size() != ops.size())
-                    throw std::invalid_argument("cache_bench: ops, keys, n_legal lengths differ");
-               if (impl != "lru" && impl != "flat")
-                    throw std::invalid_argument("cache_bench: impl is 'lru' or 'flat'");
-               const CacheBenchResult r = cache_bench(ops.data(), keys.data(), n_legal.data(), n,
-                                                      impl == "flat", capacity, ways, two_choice);
-               py::dict d;
-               d["ns"] = r.ns;
-               d["hits"] = r.hits;
-               d["misses"] = r.misses;
-               d["blend_writes"] = r.blend_writes;
-               d["evictions"] = r.evictions;
-               d["checksum"] = r.checksum;
-               return d;
-          }, py::arg("ops"), py::arg("keys"), py::arg("n_legal"), py::arg("impl"),
-             py::arg("capacity"), py::arg("ways") = 4, py::arg("two_choice") = true,
-             "Bench: one op stream (0 probe, 1 blend, 2 clear) through a fresh LRU "
-             "Cache or FlatCache, never the process's priors cache.");
           py::class_<FlatCache>(m, "FlatCache",
                "A standalone FlatCache, for tests; the search uses the process's "
                "priors cache.")
