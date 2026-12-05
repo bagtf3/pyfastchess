@@ -54,6 +54,19 @@ def test_blend_is_read_and_n_guards():
         assert pf.priors_cache_wdl(t3.root().zobrist)[1] == blend
 
 
+def test_cache_hit_expands_like_nn_result():
+    # the root of the first tree is expanded from an NN result, the second
+    # tree's from the priors-cache entry that result wrote
+    for fen, params in ((MID_FEN, ON), (BLACK_FEN, dict(ON, prior_clip_max=0.2))):
+        r1 = run_search(fen, dict(params, sims_max=1), batch=1).root()
+        t2 = pf.MCTSTree(pf.Board(fen), **dict(params, sims_max=1))
+        r2 = run_search(fen, params, batch=1, tree=t2).root()
+        assert r1.legal_moves == r2.legal_moves
+        assert r1.priors() == r2.priors()
+        assert r1.nn_wdl_white == r2.nn_wdl_white
+        assert abs(sum(r1.priors().values()) - 1.0) < 1e-2
+
+
 def test_off_writes_nothing():
     tree = run_search(MID_FEN, dict(ON, update_cache_wdl_every=0), batch=1)
     nn, blend, n = pf.priors_cache_wdl(tree.root().zobrist)

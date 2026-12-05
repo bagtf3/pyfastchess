@@ -790,9 +790,9 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // N was already incremented during descent; just backprop the cached
         // value (the search blend when on), or with sticky_bounds the exact
         // result of a proven entry. node->value keeps the raw NN WDL.
-        node->value = pe->wdl;
-        node->Qema  = pe->wdl.win - pe->wdl.loss;
-        const WDL leaf = params_.cache_wdl_on_ ? pe->leaf_wdl() : pe->wdl;
+        node->value = pe->nn_wdl();
+        node->Qema  = node->value.win - node->value.loss;
+        const WDL leaf = params_.cache_wdl_on_ ? pe->leaf_wdl() : node->value;
         back_up_along_path(node, sticky && node->is_proven() ? node->proven_wdl()
                                                              : leaf);
 
@@ -820,9 +820,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         WDL wdl_white_pov = re->wdl;
         if (node->get_stm_pov() < 0.0f) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
 
-        const float q_stm_fast = re->wdl.win - re->wdl.loss;  // re->wdl is STM-POV
-        std::vector<PriorEntry> built_priors = build_priors(node, re, q_stm_fast);
-        apply_result(node, built_priors, wdl_white_pov, /*cache=*/true);
+        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true);
 
         node->is_pending = false;
         node->is_inflight = false;
@@ -1000,13 +998,12 @@ void MCTSTree::apply_result(
 
     // move_priors and ordered_children are both in movegen order --
     // direct indexed assignment, no map needed.
-    for (size_t i = 0; i < n; ++i) {
-        node->ordered_children[i].prior     = move_priors[i].prior;
+    for (size_t i = 0; i < n; ++i)
         node->ordered_children[i].raw_prior = move_priors[i].raw_prior;
-    }
+    set_search_priors(node->ordered_children.begin(), n);
 
-    // stable-sort in-place by fudged prior descending; reuse perm for the
-    // priors-cache write below so move_idx is not recomputed.
+    // stable-sort in-place by fudged prior descending; the priors-cache write
+    // below stores the raw priors in the same order.
     uint16_t perm[256];
     for (size_t i = 0; i < n; ++i) perm[i] = static_cast<uint16_t>(i);
     std::stable_sort(perm, perm + n, [&](uint16_t a, uint16_t b) {
@@ -1030,6 +1027,8 @@ void MCTSTree::apply_result(
     }
     node->relink_children();
 
+    // rounded as the cache stores it, so a later cache hit matches exactly
+    wdl_white_pov = round_f16(wdl_white_pov);
     node->children_have_priors = true;
     const float q = wdl_white_pov.win - wdl_white_pov.loss;
     node->value = wdl_white_pov;
@@ -1037,7 +1036,7 @@ void MCTSTree::apply_result(
 
     if (cache) {
         CacheEntry e;
-        e.wdl   = wdl_white_pov;
+        e.set_nn_wdl(wdl_white_pov);
         e.priors.resize(n);
         for (size_t i = 0; i < n; ++i)
             e.priors[i] = move_priors[perm[i]];
@@ -1292,9 +1291,9 @@ void MCTSTree::expand_with_priors(MCTSNode* node,
     MCTSNode::ChildEntry* run = new_children(node, n);
     for (size_t i = 0; i < n; ++i) {
         run[i].packed_move = priors[i].packed_move;
-        run[i].prior       = priors[i].prior;
         run[i].raw_prior   = priors[i].raw_prior;
     }
+    set_search_priors(run, n);
 
     node->is_expanded = true;
     node->children_have_priors = true;
@@ -1557,10 +1556,8 @@ void MCTSTree::resolve_inflight() {
         // STM flip: raw cache holds STM-POV; flip to white-POV for black nodes
         WDL wdl_white_pov = re->wdl;
         if (node->get_stm_pov() < 0.0f) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
-        const float q_stm_inf = re->wdl.win - re->wdl.loss;  // re->wdl is STM-POV
-        std::vector<PriorEntry> built_priors = build_priors(node, re, q_stm_inf);
 
-        apply_result(node, built_priors, wdl_white_pov, /*cache=*/true);
+        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true);
 
         node->is_inflight = false;
 
@@ -1570,7 +1567,7 @@ void MCTSTree::resolve_inflight() {
 }
 
 std::vector<PriorEntry>
-MCTSTree::build_priors(MCTSNode* node, const RawEntry* re, float q_stm) const
+MCTSTree::build_priors(MCTSNode* node, const RawEntry* re) const
 {
     if (!node) {
         return {};
@@ -1590,18 +1587,12 @@ MCTSTree::build_priors(MCTSNode* node, const RawEntry* re, float q_stm) const
         throw std::runtime_error(ss.str());
     }
 
-    // Softmax over legal move logits, then apply uniform_eps + prior_clip_max.
+    // Softmax over legal move logits, in movegen order. Each tree turns these
+    // into its search priors at expansion (set_search_priors).
     const auto& policy_vec = re->p_policy;
     const auto& pairs = node->ordered_children;
     const size_t n = pairs.size();
     assert(n <= 256);
-
-    // fudged in fp32 on the stack, stored as PriorEntry at the end
-    struct BuildPrior {
-        uint16_t packed_move, move_idx;
-        float prior, raw_prior;
-    };
-    BuildPrior built_priors[256];
 
     const bool white = node->get_stm_pov() > 0.0f;
     uint16_t idx[256];
@@ -1613,119 +1604,40 @@ MCTSTree::build_priors(MCTSNode* node, const RawEntry* re, float q_stm) const
         if (logit > max_logit) max_logit = logit;
     }
 
+    float ex[256];
     float sum_exp = 0.0f;
     for (size_t i = 0; i < n; ++i) {
-        const float e = std::exp(policy_vec[idx[i]] - max_logit);
-        built_priors[i] = {pairs[i].packed_move, idx[i], e, 0.0f};
-        sum_exp += e;
+        ex[i] = std::exp(policy_vec[idx[i]] - max_logit);
+        sum_exp += ex[i];
     }
+    const float inv = sum_exp > 0.0f ? 1.0f / sum_exp : 0.0f;
+    const float u = 1.0f / static_cast<float>(n);
 
-    const float k = static_cast<float>(n);
-    if (sum_exp > 0.0f) {
-        const float inv = 1.0f / sum_exp;
-        for (size_t i = 0; i < n; ++i) built_priors[i].prior *= inv;
-    } else if (k > 0.0f) {
-        const float u = 1.0f / k;
-        for (size_t i = 0; i < n; ++i) built_priors[i].prior = u;
-    }
-
-    // snapshot raw softmax priors before any fudging
-    for (size_t i = 0; i < n; ++i) built_priors[i].raw_prior = built_priors[i].prior;
-
-    if (k > 0.0f) {
-        // Unified uniform_eps + prior_clip_max: one blend toward uniform. eps is
-        // the larger of uniform_eps and the amount needed to pull the top mass
-        // down to prior_clip_max (only when k >= 5). Convex blend keeps sum = 1.
-        const float u = 1.0f / k;
-        float eps = params_.prior_uniform_eps;
-        if (params_.prior_clip_max < 1.0f && k >= 5.0f) {
-            float top = 0.0f;
-            for (size_t i = 0; i < n; ++i) top = std::max(top, built_priors[i].prior);
-            if (top > params_.prior_clip_max && top > u)
-                eps = std::max(eps, (top - params_.prior_clip_max) / (top - u));
-        }
-        if (eps > 0.0f) {
-            const float one_minus = 1.0f - eps;
-            for (size_t i = 0; i < n; ++i)
-                built_priors[i].prior = one_minus * built_priors[i].prior + eps * u;
-        }
-
-        // Prior temperature scaling: sharpen high-entropy distributions toward target
-        if (params_.tempscale_entropy_target > 0.0f && k >= 5.0f && q_stm >= params_.tempscale_trigger_q) {
-            float H = 0.0f;
-            for (size_t i = 0; i < n; ++i)
-                if (built_priors[i].prior > 0.0f) H -= built_priors[i].prior * std::log(built_priors[i].prior);
-            const float log_k = std::log(k);
-            const float ne = H / log_k;
-
-            if (ne > params_.tempscale_entropy_target) {
-                const float u_ts = 1.0f / k;
-                const float one_minus_eps = 1.0f - params_.prior_uniform_eps;
-
-                float cand[256];
-                float lo = 0.3f, hi = 1.0f, best = 0.75f, best_dist = 1e30f;
-
-                for (int iter = 0; iter < 5; ++iter) {
-                    const float mid = (lo + hi) * 0.5f;
-                    const float inv_mid = 1.0f / mid;
-
-                    float sum_p = 0.0f;
-                    for (size_t j = 0; j < n; ++j) {
-                        cand[j] = std::pow(built_priors[j].raw_prior, inv_mid);
-                        sum_p += cand[j];
-                    }
-                    const float inv_sum = (sum_p > 0.0f) ? 1.0f / sum_p : u_ts;
-                    float s2 = 0.0f;
-                    for (size_t j = 0; j < n; ++j) {
-                        float p = one_minus_eps * (cand[j] * inv_sum) + params_.prior_uniform_eps * u_ts;
-                        p = std::min(p, params_.prior_clip_max);
-                        cand[j] = p;
-                        s2 += p;
-                    }
-                    const float inv_s2 = (s2 > 0.0f) ? 1.0f / s2 : u_ts;
-                    float H_mid = 0.0f;
-                    for (size_t j = 0; j < n; ++j) {
-                        cand[j] *= inv_s2;
-                        if (cand[j] > 0.0f) H_mid -= cand[j] * std::log(cand[j]);
-                    }
-                    const float ne_mid = H_mid / log_k;
-
-                    if (ne_mid < ne) {
-                        const float dist = std::abs(ne_mid - params_.tempscale_entropy_target);
-                        if (dist < best_dist) { best = mid; best_dist = dist; }
-                        if (dist < 0.05f) break;
-                    }
-                    if (ne_mid < params_.tempscale_entropy_target) lo = mid;
-                    else hi = mid;
-                }
-
-                // apply best T: same pipeline
-                float sum_b = 0.0f;
-                const float inv_best = 1.0f / best;
-                for (size_t i = 0; i < n; ++i) {
-                    built_priors[i].prior = std::pow(built_priors[i].raw_prior, inv_best);
-                    sum_b += built_priors[i].prior;
-                }
-                const float inv_sum_b = (sum_b > 0.0f) ? 1.0f / sum_b : u_ts;
-                float s_final = 0.0f;
-                for (size_t i = 0; i < n; ++i) {
-                    built_priors[i].prior = one_minus_eps * (built_priors[i].prior * inv_sum_b) + params_.prior_uniform_eps * u_ts;
-                    built_priors[i].prior = std::min(built_priors[i].prior, params_.prior_clip_max);
-                    s_final += built_priors[i].prior;
-                }
-                const float inv_f = (s_final > 0.0f) ? 1.0f / s_final : u_ts;
-                for (size_t i = 0; i < n; ++i)
-                    built_priors[i].prior *= inv_f;
-            }
-        }
-    }
-
-    std::vector<PriorEntry> out;
-    out.reserve(n);
+    std::vector<PriorEntry> out(n);
     for (size_t i = 0; i < n; ++i)
-        out.push_back({built_priors[i].packed_move, built_priors[i].move_idx,
-                       built_priors[i].prior, built_priors[i].raw_prior});
+        out[i] = {pairs[i].packed_move, f16(sum_exp > 0.0f ? ex[i] * inv : u)};
     return out;
+}
+
+// One blend toward uniform from the raw priors: eps is the larger of
+// prior_uniform_eps and the amount needed to pull the top prior down to
+// prior_clip_max (only with 5+ moves). Convex, so the priors still sum to 1.
+// Both expansion paths (NN result and priors-cache hit) go through here.
+void MCTSTree::set_search_priors(MCTSNode::ChildEntry* run, size_t n) const {
+    if (n == 0) return;
+    const float k = static_cast<float>(n);
+    const float u = 1.0f / k;
+    float eps = params_.prior_uniform_eps;
+    if (params_.prior_clip_max < 1.0f && k >= 5.0f) {
+        float top = 0.0f;
+        for (size_t i = 0; i < n; ++i) top = std::max(top, float(run[i].raw_prior));
+        if (top > params_.prior_clip_max && top > u)
+            eps = std::max(eps, (top - params_.prior_clip_max) / (top - u));
+    }
+    const float one_minus = 1.0f - std::max(eps, 0.0f);
+    const float eu = std::max(eps, 0.0f) * u;
+    for (size_t i = 0; i < n; ++i)
+        run[i].prior = one_minus * float(run[i].raw_prior) + eu;
 }
 
 

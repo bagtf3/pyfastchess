@@ -27,36 +27,43 @@ struct f16 {
     }
 };
 
-// unset policy index; fits the 11-bit ChildEntry field
+// unset policy index
 constexpr uint16_t NO_MOVE_IDX = 0x7FF;
+
+// A WDL as the cache stores it: each value rounded through f16.
+inline WDL round_f16(const WDL& w) noexcept {
+    return WDL{float(f16(w.win)), float(f16(w.draw)), float(f16(w.loss))};
+}
 
 struct PriorEntry {
     uint16_t packed_move = 0;    // chess-space; feeds makeMove with no parsing
-    uint16_t move_idx = NO_MOVE_IDX;  // policy-space index (1858 domain)
-    f16 prior;                   // fudged prior (post uniform_eps, floors, clip)
-    f16 raw_prior;               // raw softmax prior (post softmax, pre fudging)
+    f16 raw_prior;               // raw softmax prior; each tree sets its own search priors
 };
 
-// Priors cache entry: fudged priors for all legal moves + NN leaf WDL.
-// Written by apply_result on first NN resolution. wdl is always the original
-// NN leaf output. The blend is an EMA of search results folded in from the
-// tree (update_cache_wdl_every); blend_n is the visit count of its last write,
-// 0 = no blend. Pure 48 bytes (proven bounds & scout disproofs live in MateTT).
+// Priors cache entry: raw priors for all legal moves, sorted by prior
+// descending, + NN leaf WDL. Written by apply_result on first NN resolution.
+// The NN WDL is never replaced. The blend is an EMA of search results folded
+// in from the tree (update_cache_wdl_every); blend_n is the visit count of its
+// last write, 0 = no blend. Proven bounds & scout disproofs live in MateTT.
 struct CacheEntry {
     std::vector<PriorEntry> priors;
-    WDL wdl;                  // NN leaf WDL (white-POV); never replaced
-    f16 blend_win;            // blended WDL (white-POV)
-    f16 blend_draw;
-    f16 blend_loss;
+    f16 nn_win, nn_draw, nn_loss;            // NN leaf WDL (white-POV)
+    f16 blend_win, blend_draw, blend_loss;   // blended WDL (white-POV)
     uint16_t blend_n = 0;
 
+    WDL nn_wdl() const noexcept {
+        return WDL{float(nn_win), float(nn_draw), float(nn_loss)};
+    }
+    void set_nn_wdl(const WDL& w) noexcept {
+        nn_win = w.win; nn_draw = w.draw; nn_loss = w.loss;
+    }
     // the value a fast-path leaf backs up: the blend once written, else the NN
     WDL leaf_wdl() const noexcept {
-        if (blend_n == 0) return wdl;
+        if (blend_n == 0) return nn_wdl();
         return WDL{float(blend_win), float(blend_draw), float(blend_loss)};
     }
 };
-static_assert(sizeof(CacheEntry) == 48, "CacheEntry layout");
+static_assert(sizeof(CacheEntry) == 40, "CacheEntry layout");
 
 enum class BlendResult : uint8_t { MISS, SKIPPED, WRITTEN };
 

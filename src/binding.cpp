@@ -747,12 +747,8 @@ PYBIND11_MODULE(_core, m) {
                     std::vector<PriorEntry> entries;
                     entries.reserve(move_priors.size());
                     const backend::Board nb = t.board_at(node);
-                    for (const auto& p : move_priors) {
-                        const uint16_t packed = nb.packed_from_uci(p.first);
-                        const uint16_t midx =
-                            backend::policy_index(packed, node->get_stm_pov() > 0.0f);
-                        entries.push_back({packed, midx, p.second, 0.0f});
-                    }
+                    for (const auto& p : move_priors)
+                        entries.push_back({nb.packed_from_uci(p.first), f16(p.second)});
                     t.apply_result(node, entries, wdl, cache);
                },
                py::arg("node"), py::arg("move_priors"), py::arg("wdl_white_pov"), py::arg("cache") = true)
@@ -1090,7 +1086,8 @@ PYBIND11_MODULE(_core, m) {
                const CacheEntry* e = priors_cache().lookup_ptr(key);
                if (!e) return py::none();
                const WDL b = e->leaf_wdl();
-               return py::make_tuple(py::make_tuple(e->wdl.win, e->wdl.draw, e->wdl.loss),
+               const WDL w = e->nn_wdl();
+               return py::make_tuple(py::make_tuple(w.win, w.draw, w.loss),
                                      py::make_tuple(b.win, b.draw, b.loss),
                                      e->blend_n);
           }, "Priors cache WDLs by key, white-POV: (nn_wdl, blend_wdl, blend_n), "

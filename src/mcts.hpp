@@ -137,8 +137,6 @@ struct CollectResults {
     X(float, contempt_full_q,          0.5f)                                \
     X(float, contempt_fight_c,         0.0f)                                \
     X(int,   contempt_min_completed,   100)                                 \
-    X(float, tempscale_entropy_target, 0.0f)                                \
-    X(float, tempscale_trigger_q,      -2.0f)                               \
     X(float, qema_span,                40.0f)                               \
     X(float, qdelta_span,              100.0f)                              \
     X(int,   recent_visits_span,       400)                                 \
@@ -905,8 +903,10 @@ private:
     
     void filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch);
 
-    std::vector<PriorEntry>
-    build_priors(MCTSNode* node, const RawEntry* re, float q_stm = 0.0f) const;
+    // raw softmax priors (f16) over node's children, in movegen order
+    std::vector<PriorEntry> build_priors(MCTSNode* node, const RawEntry* re) const;
+    // each child's search prior from its raw prior and this tree's params
+    void set_search_priors(MCTSNode::ChildEntry* run, size_t n) const;
 
     // Noise internals (no lock, caller must ensure safety)
     void apply_root_noise_nolock(float eps, float alpha);

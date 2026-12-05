@@ -268,18 +268,16 @@ CacheBenchResult cache_bench(const uint8_t* ops, const uint64_t* keys,
             const CacheEntry* e = lru->lookup_ptr(key);
             if (e) {
                 ++r.hits;
-                for (const PriorEntry& pe : e->priors) sum += float(pe.prior);
+                for (const PriorEntry& pe : e->priors) sum += float(pe.raw_prior);
                 sum += e->leaf_wdl().win;
             } else {
                 ++r.misses;
                 CacheEntry ce;
-                ce.wdl = fake_wdl(key);
+                ce.set_nn_wdl(fake_wdl(key));
                 ce.priors.resize(nl);
                 const std::vector<float>& p = table.p[nl];
                 for (int j = 0; j < nl; ++j) {
                     ce.priors[j].packed_move = table.moves[j];
-                    ce.priors[j].move_idx = static_cast<uint16_t>(j);
-                    ce.priors[j].prior = p[j];
                     ce.priors[j].raw_prior = p[j];
                 }
                 lru->insert(key, std::move(ce));
