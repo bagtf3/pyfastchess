@@ -1054,6 +1054,8 @@ PYBIND11_MODULE(_core, m) {
                d["evictions"] = s.evictions;
                d["queries"] = s.queries;
                d["hits"] = s.hits;
+               d["trunc_hits"] = s.trunc_hits;
+               d["invariant_fails"] = s.invariant_fails;
                return d;
           });
 
@@ -1081,9 +1083,52 @@ PYBIND11_MODULE(_core, m) {
           }, py::arg("ops"), py::arg("keys"), py::arg("n_legal"), py::arg("impl"),
              py::arg("capacity"), py::arg("ways") = 4, py::arg("two_choice") = true,
              "Bench: one op stream (0 probe, 1 blend, 2 clear) through a fresh LRU "
-             "Cache or FlatCache. Test-only; the search never uses FlatCache.");
+             "Cache or FlatCache, never the process's priors cache.");
+          py::class_<FlatCache>(m, "FlatCache",
+               "A standalone FlatCache, for tests; the search uses the process's "
+               "priors cache.")
+               .def(py::init<size_t, int, bool>(), py::arg("capacity"),
+                    py::arg("ways") = 8, py::arg("two_choice") = true)
+               .def("insert", [](FlatCache& c, uint64_t key, py::tuple wdl,
+                                 const std::vector<uint16_t>& moves,
+                                 const std::vector<float>& raw_priors) {
+                    if (moves.size() != raw_priors.size() || moves.size() > 255)
+                         throw std::invalid_argument("insert: moves / raw_priors mismatch");
+                    c.insert(key, WDL{wdl[0].cast<float>(), wdl[1].cast<float>(),
+                                      wdl[2].cast<float>()},
+                             moves.data(), raw_priors.data(), static_cast<int>(moves.size()));
+               }, py::arg("key"), py::arg("wdl"), py::arg("moves"), py::arg("raw_priors"))
+               .def("lookup", [](FlatCache& c, uint64_t key) -> py::object {
+                    const FlatEntry* e = c.lookup(key);
+                    if (!e) return py::none();
+                    const WDL w = e->nn_wdl(), b = e->leaf_wdl();
+                    py::list slots;
+                    for (int j = 0; j < e->n_stored; ++j)
+                         slots.append(py::make_tuple(e->slots[j].packed_move,
+                                                     float(e->slots[j].raw_prior)));
+                    py::dict d;
+                    d["nn_wdl"] = py::make_tuple(w.win, w.draw, w.loss);
+                    d["leaf_wdl"] = py::make_tuple(b.win, b.draw, b.loss);
+                    d["blend_n"] = e->blend_n;
+                    d["n_legal"] = e->n_legal;
+                    d["tail_mass"] = float(e->tail_mass);
+                    d["slots"] = slots;
+                    return d;
+               }, py::arg("key"))
+               .def("update_blend", [](FlatCache& c, uint64_t key, py::tuple wdl,
+                                       uint32_t n, float alpha) {
+                    const BlendResult r = c.update_blend(
+                         key, WDL{wdl[0].cast<float>(), wdl[1].cast<float>(),
+                                  wdl[2].cast<float>()}, n, alpha);
+                    return r == BlendResult::WRITTEN ? "written"
+                         : r == BlendResult::SKIPPED ? "skipped" : "miss";
+               }, py::arg("key"), py::arg("wdl"), py::arg("n"), py::arg("alpha"))
+               .def("clear", &FlatCache::clear)
+               .def_property_readonly("capacity", &FlatCache::capacity)
+               .def_property_readonly("size", &FlatCache::size)
+               .def_property_readonly("evictions", &FlatCache::evictions);
           m.def("priors_cache_wdl", [](uint64_t key) -> py::object {
-               const CacheEntry* e = priors_cache().lookup_ptr(key);
+               const FlatEntry* e = priors_cache().lookup(key);
                if (!e) return py::none();
                const WDL b = e->leaf_wdl();
                const WDL w = e->nn_wdl();

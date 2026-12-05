@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache.hpp"
+#include "flat_cache.hpp"
 #include "mate_tt.hpp"
 #include <array>
 #include <memory>
@@ -13,15 +14,12 @@
 
 // Process-global singletons used by MCTS.
 //
-// priors_cache()      LRU Cache, 1.2M capacity.
-//                     Stores "fudged" priors + NN value keyed by zobrist.
-//                     "Fudged" = raw NN softmax output after uniform_eps mixing
-//                     (blends in a flat uniform prior) and prior_clip_max clipping
-//                     (caps any single move prior), then renormalized.
+// priors_cache()      FlatCache, 2^21 slots, 8-way, two-choice.
+//                     Stores the top FLAT_K raw priors + tail mass, the NN WDL
+//                     and the search blend, keyed by the salted cache key.
 //                     Persists for the whole session; shared across all trees
-//                     in this process. Updated by apply_result on first NN
-//                     resolution, and periodically refreshed with visit-derived
-//                     priors by maybe_update_priors_cache.
+//                     in this process. Written by apply_result on first NN
+//                     resolution; the blend by update_cache_wdl_every.
 //
 // mate_tt()           Fixed-size 2-way MateTT, 262k buckets x 2 slots = 16 MB.
 //                     Stores proven bounds and mate_scout disproofs keyed by
@@ -68,6 +66,8 @@ struct CacheStats {
     size_t evictions = 0;
     size_t queries = 0;
     size_t hits = 0;
+    size_t trunc_hits = 0;        // hits whose entry left out some legal moves
+    size_t invariant_fails = 0;   // hits rejected as misses; should stay 0
 };
 
 // ---------------- RawPolicyCache class ----------------
@@ -92,7 +92,7 @@ private:
 };
 
 // ---------------- Singletons accessors ----------------
-Cache& priors_cache();          // LRU cache, 1.2M capacity
+FlatCache& priors_cache();      // flat set-associative cache, 2^21 slots
 RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox, 48k capacity
 MateTT& mate_tt();              // 2-way MateTT, 524k slots (16 MB)
 

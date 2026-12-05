@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -157,6 +158,15 @@ void FlatCache::clear() {
     inserts_ = 0;
     size_ = 0;
     queries_ = hits_ = evictions_ = 0;
+    trunc_hits_ = 0;
+}
+
+void FlatCache::note_invariant_fail(uint64_t key, int n_legal, int n_entry) {
+    // never reset by clear(): any nonzero count is a bug worth seeing
+    if (++invariant_fails_ <= 10)
+        std::fprintf(stderr, "[priors_cache] entry/position mismatch: key=%llx legal=%d "
+                     "entry=%d (treated as a miss)\n",
+                     static_cast<unsigned long long>(key), n_legal, n_entry);
 }
 
 namespace {

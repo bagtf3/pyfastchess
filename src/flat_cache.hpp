@@ -4,9 +4,8 @@
 #include <vector>
 #include "cache.hpp"
 
-// Candidate replacement for the priors cache (Cache), benched side by side
-// by cache_bench; not used by the search. A flat, preallocated,
-// set-associative table: each key lives in one of `ways` slots of its bucket
+// The priors cache (priors_cache()). A flat, preallocated, set-associative
+// table: each key lives in one of `ways` slots of its bucket
 // (low key bits), or with two_choice in either of two buckets (low bits and
 // bits 40+), inserted into the emptier one. When both are full the victim is
 // chosen across both: the oldest age stamp, then the lower blend_n.
@@ -67,6 +66,14 @@ public:
     uint64_t queries() const { return queries_; }
     uint64_t hits() const { return hits_; }
     uint64_t evictions() const { return evictions_; }
+    uint64_t trunc_hits() const { return trunc_hits_; }
+    uint64_t invariant_fails() const { return invariant_fails_; }
+
+    // Kept by the search, which expands from an entry: a hit whose entry left
+    // out legal moves, and a hit rejected because the entry does not match
+    // the position's legal moves (warned on stderr the first few times).
+    void note_trunc_hit() { ++trunc_hits_; }
+    void note_invariant_fail(uint64_t key, int n_legal, int n_entry);
 
 private:
     size_t n_buckets_;
@@ -81,6 +88,7 @@ private:
     uint64_t tick_every_;
     size_t size_ = 0;
     uint64_t queries_ = 0, hits_ = 0, evictions_ = 0;
+    uint64_t trunc_hits_ = 0, invariant_fails_ = 0;
 
     FlatGroup& group(ptrdiff_t slot) { return groups_[slot >> 2]; }
     const FlatGroup& group(ptrdiff_t slot) const { return groups_[slot >> 2]; }

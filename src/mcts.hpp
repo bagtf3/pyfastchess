@@ -899,7 +899,8 @@ private:
     // Expand from an already-generated movelist (skips a redundant movegen).
     void expand_with_uniform_priors(MCTSNode* node, const backend::Board& b,
                                     const chess::Movelist& ml);
-    void expand_with_priors(MCTSNode* node, const std::vector<PriorEntry>& priors);
+    bool expand_from_cache(MCTSNode* node, const FlatEntry& e,
+                           const chess::Movelist& moves, uint64_t key);
     
     void filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch);
 

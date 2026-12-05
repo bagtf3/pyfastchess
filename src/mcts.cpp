@@ -773,12 +773,10 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         node->zobrist = key;
     }
 
-    // Try priors cache fast-path
-    const CacheEntry* pe = priors_cache().lookup_ptr(key);
-    if (pe) {
-        // expand with cached priors (placeholders; lazy children)
-        // expand_with_priors should set children_have_priors = true
-        expand_with_priors(node, pe->priors);
+    // Try priors cache fast-path; an entry that does not match this
+    // position's legal moves is treated as a miss
+    const FlatEntry* pe = priors_cache().lookup(key);
+    if (pe && expand_from_cache(node, *pe, tom.moves, key)) {
         const MateTTEntry* tte = load_bounds(node, key);
         scout_leaf(node, key, walk_, scout_limits(), tte);
 
@@ -1035,14 +1033,15 @@ void MCTSTree::apply_result(
     node->Qema  = q;
 
     if (cache) {
-        CacheEntry e;
-        e.set_nn_wdl(wdl_white_pov);
-        e.priors.resize(n);
-        for (size_t i = 0; i < n; ++i)
-            e.priors[i] = move_priors[perm[i]];
-
+        // the children are sorted now; the cache keeps the leading FLAT_K
+        uint16_t moves[256];
+        float raw[256];
+        for (size_t i = 0; i < n; ++i) {
+            moves[i] = node->ordered_children[i].packed_move;
+            raw[i] = float(node->ordered_children[i].raw_prior);
+        }
         uint64_t key = (node->zobrist != 0) ? node->zobrist : node_key(board_at(node));
-        priors_cache().insert(key, std::move(e));
+        priors_cache().insert(key, wdl_white_pov, moves, raw, static_cast<int>(n));
     }
 
     // auto-apply Dirichlet noise when root gets its first priors (after cache write)
@@ -1280,23 +1279,64 @@ void MCTSTree::expand_with_uniform_priors(MCTSNode* node, const backend::Board& 
     fill_uniform_children(node, b.packed_pairs_from_moves(ml));
 }
 
-void MCTSTree::expand_with_priors(MCTSNode* node,
-    const std::vector<PriorEntry>& priors) {
-    if (!node) return;
-
-    // Always called on a node with no children (priors cache fast-path).
-    // Incoming priors are already sorted by prior desc (stored that way in CacheEntry).
-    const size_t n = priors.size();
-
-    MCTSNode::ChildEntry* run = new_children(node, n);
-    for (size_t i = 0; i < n; ++i) {
-        run[i].packed_move = priors[i].packed_move;
-        run[i].raw_prior   = priors[i].raw_prior;
+// Expands a node with no children from its priors-cache entry. The stored
+// moves come first, in their cached (prior-sorted) order, then the legal moves
+// the entry left out, in movegen order, sharing the tail mass evenly. Returns
+// false, expanding nothing, when the entry does not account for exactly this
+// position's legal moves.
+bool MCTSTree::expand_from_cache(MCTSNode* node, const FlatEntry& e,
+                                 const chess::Movelist& moves, uint64_t key) {
+    const int n = static_cast<int>(moves.size());
+    const int ns = e.n_stored;
+    if (e.n_legal != n || ns != std::min(n, FLAT_K)) {
+        priors_cache().note_invariant_fail(key, n, e.n_legal);
+        return false;
     }
-    set_search_priors(run, n);
+
+    uint16_t tail[256];
+    int nt = 0;
+    if (n > ns) {
+        // left-out moves: a from/to bitset of the stored moves, except
+        // promotions (several share a from/to), which match exactly
+        uint64_t seen[64] = {};
+        for (int j = 0; j < ns; ++j) {
+            const uint16_t m = e.slots[j].packed_move & 0xFFF;
+            seen[m >> 6] |= uint64_t{1} << (m & 63);
+        }
+        for (const chess::Move& mv : moves) {
+            const uint16_t pm = mv.move();
+            bool stored;
+            if ((pm & 0xC000) == chess::Move::PROMOTION) {
+                stored = false;
+                for (int j = 0; j < ns && !stored; ++j) stored = e.slots[j].packed_move == pm;
+            } else {
+                const uint16_t m = pm & 0xFFF;
+                stored = (seen[m >> 6] >> (m & 63)) & 1;
+            }
+            if (!stored) tail[nt++] = pm;
+        }
+        if (ns + nt != n) {
+            priors_cache().note_invariant_fail(key, n, ns + nt);
+            return false;
+        }
+        priors_cache().note_trunc_hit();
+    }
+
+    MCTSNode::ChildEntry* run = new_children(node, static_cast<size_t>(n));
+    for (int j = 0; j < ns; ++j) {
+        run[j].packed_move = e.slots[j].packed_move;
+        run[j].raw_prior   = e.slots[j].raw_prior;
+    }
+    const f16 share(nt ? float(e.tail_mass) / static_cast<float>(nt) : 0.0f);
+    for (int t = 0; t < nt; ++t) {
+        run[ns + t].packed_move = tail[t];
+        run[ns + t].raw_prior   = share;
+    }
+    set_search_priors(run, static_cast<size_t>(n));
 
     node->is_expanded = true;
     node->children_have_priors = true;
+    return true;
 }
 
 void MCTSTree::apply_root_noise_nolock(float eps, float alpha) {

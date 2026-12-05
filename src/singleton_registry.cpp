@@ -85,8 +85,8 @@ size_t RawPolicyCache::capacity() const {
 
 // ---------- Singletons (priors, raw) ----------
 // create static Cache objects with requested capacities
-Cache& priors_cache() {
-    static Cache c(2000000);
+FlatCache& priors_cache() {
+    static FlatCache c(size_t{1} << 21, 8, true);
     return c;
 }
 
@@ -102,13 +102,15 @@ MateTT& mate_tt() {
 
 // ---------- convenience wrappers ----------
 CacheStats priors_cache_stats() {
-    Cache& c = priors_cache();
+    FlatCache& c = priors_cache();
     CacheStats s;
     s.size = c.size();
     s.capacity = c.capacity();
     s.evictions = c.evictions();
     s.queries = c.queries();
     s.hits = c.hits();
+    s.trunc_hits = c.trunc_hits();
+    s.invariant_fails = c.invariant_fails();
     return s;
 }
 
