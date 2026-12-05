@@ -64,7 +64,7 @@ struct MateTTStats {
 // proven entry (lo == hi).
 class MateTT {
 public:
-    static constexpr size_t kDefaultBuckets = 1ULL << 18;  // 262,144 buckets = 524,288 slots = 16 MB
+    static constexpr size_t kDefaultBuckets = 1ULL << 20;  // 1,048,576 buckets = 2,097,152 slots = 64 MB
 
     explicit MateTT(size_t num_buckets = kDefaultBuckets);
 
