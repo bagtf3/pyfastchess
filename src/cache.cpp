@@ -7,7 +7,6 @@ Cache::Cache(size_t max_size) : max_size_(max_size) {
 }
 
 bool Cache::lookup(uint64_t key, CacheEntry& out) {
-    std::lock_guard<std::mutex> g(mutex_);
     ++queries_;
 
     auto it = map_.find(key);
@@ -24,7 +23,6 @@ bool Cache::lookup(uint64_t key, CacheEntry& out) {
 }
 
 const CacheEntry* Cache::lookup_ptr(uint64_t key) {
-    std::lock_guard<std::mutex> g(mutex_);
     ++queries_;
 
     auto it = map_.find(key);
@@ -38,13 +36,29 @@ const CacheEntry* Cache::lookup_ptr(uint64_t key) {
     // no alloc/free, and the stored iterator stays valid (same node).
     order_.splice(order_.end(), order_, it->second.second);
 
-    // return pointer to stored entry (safe while holding lock in caller?
-    //  NOTE: caller should not hold pointer across unlocked region)
+    // valid until the next insert or clear
     return &it->second.first;
 }
 
+BlendResult Cache::update_blend(uint64_t key, const WDL& search, uint32_t n,
+                                float alpha) {
+    auto it = map_.find(key);
+    if (it == map_.end()) return BlendResult::MISS;
+    touch(it->second.second);
+
+    CacheEntry& e = it->second.first;
+    const uint16_t n16 = static_cast<uint16_t>(std::min<uint32_t>(n, UINT16_MAX));
+    if (n16 <= e.blend_n) return BlendResult::SKIPPED;
+
+    const WDL cur = e.leaf_wdl();
+    e.blend_win  = cur.win  + alpha * (search.win  - cur.win);
+    e.blend_draw = cur.draw + alpha * (search.draw - cur.draw);
+    e.blend_loss = cur.loss + alpha * (search.loss - cur.loss);
+    e.blend_n = n16;
+    return BlendResult::WRITTEN;
+}
+
 void Cache::insert(uint64_t key, CacheEntry entry) {
-    std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it != map_.end()) {
         // replace existing entry (move assignment)
@@ -65,7 +79,6 @@ void Cache::insert(uint64_t key, CacheEntry entry) {
 }
 
 void Cache::clear() {
-    std::lock_guard<std::mutex> g(mutex_);
     map_.clear();
     order_.clear();
     evictions_ = 0;
@@ -74,19 +87,17 @@ void Cache::clear() {
 }
 
 void Cache::touch(ListIt it) {
-    // caller must hold mutex_.
     // Splice relinks the existing list node in place — no alloc/free,
     // no second hash lookup, and the iterator stored in map_ stays valid.
     order_.splice(order_.end(), order_, it);
 }
 
 size_t Cache::size() const {
-    std::lock_guard<std::mutex> g(mutex_);
     return map_.size();
 }
 
 size_t Cache::capacity() const { return max_size_; }
 
-size_t Cache::evictions() const { std::lock_guard<std::mutex> g(mutex_); return evictions_; }
-size_t Cache::queries() const { std::lock_guard<std::mutex> g(mutex_); return queries_; }
-size_t Cache::hits() const { std::lock_guard<std::mutex> g(mutex_); return hits_; }
+size_t Cache::evictions() const { return evictions_; }
+size_t Cache::queries() const { return queries_; }
+size_t Cache::hits() const { return hits_; }

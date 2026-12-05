@@ -7,7 +7,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <atomic>
-#include <mutex>
 #include <iostream>
 #include <random>
 #include <iomanip>
@@ -604,7 +603,6 @@ void MCTSTree::apply_params(const SearchParams& p) {
                 "ctrl_ext_max and ctrl_ext_sims >= 0");
     }
 
-    std::lock_guard<std::mutex> g(tree_mutex_);
     const bool contempt_changed =
         p.contempt_zero_q != params_.contempt_zero_q ||
         p.contempt_full_q != params_.contempt_full_q ||
@@ -625,7 +623,9 @@ void MCTSTree::apply_params(const SearchParams& p) {
     q.pruning_on_ = q.pruning_factor > 0.0f;
     q.descent_cap_on_ = q.tree_descent_cap > 0;
     q.scout_on_ = q.scout_plies > 0;
+    q.cache_wdl_on_ = q.update_cache_wdl_every > 0;
 
+    cache_wdl_alpha_ = 2.0f / (q.update_cache_wdl_ema_span + 1.0f);
     qema_a_ = 2.0f / (q.qema_span + 1.0f);
     qema_d_ = 1.0f - qema_a_;
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
@@ -788,11 +788,13 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         }
 
         // N was already incremented during descent; just backprop the cached
-        // value, or with sticky_bounds the exact result of a proven entry
+        // value (the search blend when on), or with sticky_bounds the exact
+        // result of a proven entry. node->value keeps the raw NN WDL.
         node->value = pe->wdl;
-        node->Qema  = pe->value;   // pe->value = win - loss scalar
+        node->Qema  = pe->wdl.win - pe->wdl.loss;
+        const WDL leaf = params_.cache_wdl_on_ ? pe->leaf_wdl() : pe->wdl;
         back_up_along_path(node, sticky && node->is_proven() ? node->proven_wdl()
-                                                             : node->value);
+                                                             : leaf);
 
         cc.tag = CollectTag::CACHED;
         return cc;
@@ -1036,7 +1038,6 @@ void MCTSTree::apply_result(
     if (cache) {
         CacheEntry e;
         e.wdl   = wdl_white_pov;
-        e.value = q;
         e.priors.resize(n);
         for (size_t i = 0; i < n; ++i)
             e.priors[i] = move_priors[perm[i]];
@@ -1138,11 +1139,9 @@ void MCTSTree::on_qmm_new_best(MCTSNode* n) {
 void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
     if (!leaf) return;
 
-    //std::lock_guard<std::mutex> g(tree_mutex_);
     back_up_along_path_nolock(leaf, wdl);
 }
 
-// Nolock variant: caller must hold tree_mutex_.
 //  Accumulates p_win/p_draw/p_loss and recomputes Q.
 void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
     if (!leaf) return;
@@ -1172,6 +1171,7 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
         }
         assert(n->s->not_done > 0);
         --n->s->not_done;
+        if (params_.cache_wdl_on_) maybe_blend_cache_wdl(n);
         if (prev && bounds_live) {
             bounds_live = n->update_bounds();
             if (bounds_live && n->zobrist)
@@ -1221,6 +1221,21 @@ void MCTSTree::back_up_along_path_nolock(MCTSNode* leaf, WDL wdl) {
             last ? last->uci_str().c_str() : "<null>"
         );
     }
+}
+
+// Every update_cache_wdl_every completed backups, fold the node's search WDL
+// into its priors-cache entry. NodeStats sums and the cache are both
+// white-POV, so no flip. Terminal and proven nodes are exact; left alone.
+void MCTSTree::maybe_blend_cache_wdl(MCTSNode* n) {
+    const int nd = n->s->n_done();
+    if (nd <= 0 || nd % params_.update_cache_wdl_every != 0) return;
+    if (n->is_terminal || n->is_proven() || n->zobrist == 0) return;
+    const float inv = 1.0f / static_cast<float>(nd);
+    const WDL search{n->s->p_win() * inv, n->s->p_draw() * inv, n->s->p_loss() * inv};
+    ++cache_wdl_checks_;
+    const BlendResult r = priors_cache().update_blend(
+        n->zobrist, search, static_cast<uint32_t>(nd), cache_wdl_alpha_);
+    if (r == BlendResult::WRITTEN) ++cache_wdl_writes_;
 }
 
 // pairs are (packed_move, policy_idx) in movegen order
@@ -1384,7 +1399,6 @@ void MCTSTree::seed_new_root_plus_one() {
 
 void MCTSTree::add_root_dirichlet_noise(float eps, float alpha) {
     if (eps <= 0.0f || alpha <= 0.0f) return;
-    std::lock_guard<std::mutex> g(tree_mutex_);
     apply_root_noise_nolock(eps, alpha);
     noise_added_ = true;
 }
@@ -1785,7 +1799,6 @@ void MCTSTree::start_new_move_nolock() {
 }
 
 bool MCTSTree::advance_root(const std::string& mv) {
-    std::lock_guard<std::mutex> g(tree_mutex_);
     MCTSNode* old_root = root_;
     if (!old_root) return false;
 
@@ -2039,6 +2052,8 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
 }
 
 void MCTSTree::reset_early_stop() {
+    cache_wdl_checks_ = 0;
+    cache_wdl_writes_ = 0;
     es_tripped_ = false;
     es_stop_reason_.clear();
     ctrl_ = ControllerTrack{};
@@ -2227,7 +2242,6 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
 }
 
 CheckInFeatures MCTSTree::search_check_in_features() {
-    std::lock_guard<std::mutex> g(tree_mutex_);
     MCTSNode* r = root_;
     if (r && !r->sharp_tagged) r->tag_sharp_children(root_board().raw_board());
     LeaderStep step;
@@ -2393,7 +2407,6 @@ void MCTSTree::ctrl_check_in_nolock(int root_n) {
 }
 
 double MCTSTree::bench_search_check_in_features(int reps) {
-    std::lock_guard<std::mutex> g(tree_mutex_);
     MCTSNode* r = root_;
     if (r && !r->sharp_tagged) r->tag_sharp_children(root_board().raw_board());
     std::vector<std::pair<uint16_t, int>> scratch;
@@ -2414,7 +2427,6 @@ double MCTSTree::bench_search_check_in_features(int reps) {
 }
 
 int MCTSTree::effective_mbs(int base, int start_cap) const {
-    std::lock_guard<std::mutex> g(tree_mutex_);
     const int root_n = root_ ? root_->visit_count() : 0;
     float start = 0.5f * static_cast<float>(params_.sims_max);
     if (start_cap > 0) start = std::min(start, static_cast<float>(start_cap));
@@ -2485,7 +2497,6 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
 
 MCTSTree::NNResult MCTSTree::emulate_nn_result() const {
     NNResult result;
-    std::lock_guard<std::mutex> g(tree_mutex_);
     const MCTSNode* r = root_;
     if (!r || !r->is_expanded || !r->children_have_priors) return result;
 

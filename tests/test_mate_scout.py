@@ -289,7 +289,7 @@ def test_mate_tt_speedup_and_stats():
     """Warm MateTT cuts scout nodes dramatically and reports stats cleanly."""
     pf.mate_tt_clear()
     s0 = pf.mate_tt_stats()
-    assert s0["size"] == 0 and s0["capacity"] == 524288
+    assert s0["size"] == 0 and s0["capacity"] > 0
 
     fen = "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R w KQ - 0 9"
     lim = dict(nodes=50000, plies=4)

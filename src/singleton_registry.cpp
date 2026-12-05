@@ -24,7 +24,6 @@ void RawPolicyCache::evict_if_needed_unlocked() {
 
 void RawPolicyCache::bulk_insert(
     std::vector<std::tuple<uint64_t, WDL, std::vector<float>>>&& batch) {
-    std::lock_guard<std::mutex> g(mutex_);
     if (batch.size()) {
         map_.reserve(std::min<size_t>(map_.size() + batch.size(), capacity_ * 2));
     }
@@ -53,14 +52,12 @@ void RawPolicyCache::bulk_insert(
 }
 
 const RawEntry* RawPolicyCache::lookup(uint64_t key) const {
-    std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it == map_.end()) return nullptr;
     return &it->second;
 }
 
 void RawPolicyCache::erase(uint64_t key) {
-    std::lock_guard<std::mutex> g(mutex_);
     auto it = map_.find(key);
     if (it != map_.end()) {
         map_.erase(it);
@@ -69,14 +66,12 @@ void RawPolicyCache::erase(uint64_t key) {
 }
 
 void RawPolicyCache::clear() {
-    std::lock_guard<std::mutex> g(mutex_);
     map_.clear();
     order_.clear();
     evictions_ = 0;
 }
 
 RawStats RawPolicyCache::stats() const {
-    std::lock_guard<std::mutex> g(mutex_);
     RawStats s;
     s.size = map_.size();
     s.capacity = capacity_;
@@ -91,7 +86,7 @@ size_t RawPolicyCache::capacity() const {
 // ---------- Singletons (priors, raw) ----------
 // create static Cache objects with requested capacities
 Cache& priors_cache() {
-    static Cache c(1200000);
+    static Cache c(2000000);
     return c;
 }
 

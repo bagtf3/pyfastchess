@@ -9,6 +9,7 @@
 #include "backend.hpp"
 #include "mcts.hpp"
 #include "cache.hpp"
+#include "flat_cache.hpp"
 #include "singleton_registry.hpp"
 #include "scout.hpp"
 
@@ -857,6 +858,8 @@ PYBIND11_MODULE(_core, m) {
                return d;
           }, "Mate scout calls, nodes, proofs (wins / losses, STM-POV at the "
              "leaf) and time over this tree's life.")
+          .def("cache_wdl_stats", &MCTSTree::cache_wdl_stats,
+               "Cache WDL blend this move: (checks, writes).")
           .def("get_ctrl_summary", [](const MCTSTree& t) {
                const auto& c = t.ctrl_summary();
                py::dict d;
@@ -1059,6 +1062,39 @@ PYBIND11_MODULE(_core, m) {
           });
 
           m.def("priors_cache_clear", []() { priors_cache_clear(); });
+          m.def("cache_bench", [](py::array_t<uint8_t, py::array::c_style | py::array::forcecast> ops,
+                                  py::array_t<uint64_t, py::array::c_style | py::array::forcecast> keys,
+                                  py::array_t<uint8_t, py::array::c_style | py::array::forcecast> n_legal,
+                                  const std::string& impl, size_t capacity, int ways,
+                                  bool two_choice) {
+               const size_t n = static_cast<size_t>(ops.size());
+               if (keys.size() != ops.size() || n_legal.size() != ops.size())
+                    throw std::invalid_argument("cache_bench: ops, keys, n_legal lengths differ");
+               if (impl != "lru" && impl != "flat")
+                    throw std::invalid_argument("cache_bench: impl is 'lru' or 'flat'");
+               const CacheBenchResult r = cache_bench(ops.data(), keys.data(), n_legal.data(), n,
+                                                      impl == "flat", capacity, ways, two_choice);
+               py::dict d;
+               d["ns"] = r.ns;
+               d["hits"] = r.hits;
+               d["misses"] = r.misses;
+               d["blend_writes"] = r.blend_writes;
+               d["evictions"] = r.evictions;
+               d["checksum"] = r.checksum;
+               return d;
+          }, py::arg("ops"), py::arg("keys"), py::arg("n_legal"), py::arg("impl"),
+             py::arg("capacity"), py::arg("ways") = 4, py::arg("two_choice") = true,
+             "Bench: one op stream (0 probe, 1 blend, 2 clear) through a fresh LRU "
+             "Cache or FlatCache. Test-only; the search never uses FlatCache.");
+          m.def("priors_cache_wdl", [](uint64_t key) -> py::object {
+               const CacheEntry* e = priors_cache().lookup_ptr(key);
+               if (!e) return py::none();
+               const WDL b = e->leaf_wdl();
+               return py::make_tuple(py::make_tuple(e->wdl.win, e->wdl.draw, e->wdl.loss),
+                                     py::make_tuple(b.win, b.draw, b.loss),
+                                     e->blend_n);
+          }, "Priors cache WDLs by key, white-POV: (nn_wdl, blend_wdl, blend_n), "
+             "blend_wdl = nn_wdl while blend_n is 0. None on a miss.");
 
           m.def("mate_tt_stats", []() {
                MateTTStats s = mate_tt_stats();

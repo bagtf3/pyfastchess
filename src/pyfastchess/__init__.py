@@ -28,6 +28,8 @@ raw_cache_stats = _core.raw_cache_stats
 # priors cache controls
 priors_cache_stats = _core.priors_cache_stats
 priors_cache_clear = _core.priors_cache_clear
+priors_cache_wdl = _core.priors_cache_wdl
+cache_bench = _core.cache_bench
 
 # mate transposition table controls
 mate_tt_stats = _core.mate_tt_stats
@@ -97,6 +99,8 @@ __all__ = [
     "raw_cache_stats",
     "priors_cache_stats",
     "priors_cache_clear",
+    "priors_cache_wdl",
+    "cache_bench",
     "mate_tt_stats",
     "mate_tt_clear",
     "mate_tt_lookup",

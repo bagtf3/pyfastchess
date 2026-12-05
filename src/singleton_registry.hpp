@@ -6,7 +6,6 @@
 #include <memory>
 #include <cstdint>
 #include <deque>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -86,7 +85,6 @@ public:
 
 private:
     size_t capacity_;
-    mutable std::mutex mutex_;
     std::unordered_map<uint64_t, RawEntry> map_;
     std::deque<uint64_t> order_;
     size_t evictions_{0};

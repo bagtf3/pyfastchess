@@ -1,7 +1,6 @@
 #pragma once
 #include <unordered_map>
 #include <list>
-#include <mutex>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -39,18 +38,31 @@ struct PriorEntry {
 };
 
 // Priors cache entry: fudged priors for all legal moves + NN leaf WDL.
-// Written by apply_result on first NN resolution. WDL is always the original
-// NN leaf output. Pure 48 bytes (proven bounds & scout disproofs live in MateTT).
+// Written by apply_result on first NN resolution. wdl is always the original
+// NN leaf output. The blend is an EMA of search results folded in from the
+// tree (update_cache_wdl_every); blend_n is the visit count of its last write,
+// 0 = no blend. Pure 48 bytes (proven bounds & scout disproofs live in MateTT).
 struct CacheEntry {
     std::vector<PriorEntry> priors;
-    WDL wdl;                  // NN leaf WDL (white-POV); never replaced with accumulated Q
-    float value = 0.0f;       // wdl.win - wdl.loss, kept for Qema init and inspection
-    int visits = 0;           // node visit count when this entry was last written
+    WDL wdl;                  // NN leaf WDL (white-POV); never replaced
+    f16 blend_win;            // blended WDL (white-POV)
+    f16 blend_draw;
+    f16 blend_loss;
+    uint16_t blend_n = 0;
+
+    // the value a fast-path leaf backs up: the blend once written, else the NN
+    WDL leaf_wdl() const noexcept {
+        if (blend_n == 0) return wdl;
+        return WDL{float(blend_win), float(blend_draw), float(blend_loss)};
+    }
 };
 static_assert(sizeof(CacheEntry) == 48, "CacheEntry layout");
 
+enum class BlendResult : uint8_t { MISS, SKIPPED, WRITTEN };
+
 // LRU priors cache: stores processed priors + NN value keyed by zobrist.
-// Long-lived across the entire session; 1.2M capacity.
+// Long-lived across the entire session; capacity set in singleton_registry.
+// Single-threaded: every caller holds the GIL, so there are no locks.
 // Fast-path: a hit in collect_one_leaf_tagged expands the node without NN inference.
 class Cache {
 public:
@@ -64,6 +76,11 @@ public:
 
     // returns pointer to entry & touches LRU; nullptr if miss
     const CacheEntry* lookup_ptr(uint64_t key);
+
+    // Folds a search result (white-POV WDL backed up over n visits) into the
+    // entry's blend: blend += alpha * (search - blend), seeded from the NN WDL.
+    // Written only when n beats the last write's n. A hit touches LRU either way.
+    BlendResult update_blend(uint64_t key, const WDL& search, uint32_t n, float alpha);
 
     // clear cache and reset counters
     void clear();
@@ -93,8 +110,6 @@ private:
     size_t queries_{0};
     size_t hits_{0};
 
-    // internal mutex to protect all access
-    mutable std::mutex mutex_;
 
     void touch(ListIt it); // move an existing list iterator to MRU
 };

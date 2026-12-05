@@ -18,7 +18,6 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <thread>
 #include <chrono>
 #include "backend.hpp"
@@ -168,7 +167,9 @@ struct CollectResults {
     X(float, scout_gate,               0.75f)                               \
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
-    X(int,   scout_time_us,            0)
+    X(int,   scout_time_us,            0)                                   \
+    X(int,   update_cache_wdl_every,   0)                                   \
+    X(float, update_cache_wdl_ema_span, 4.0f)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -183,11 +184,12 @@ struct SearchParams {
     bool pruning_on_ = false;         // pruning_factor > 0
     bool descent_cap_on_ = false;     // tree_descent_cap > 0
     bool scout_on_ = false;           // scout_plies > 0
+    bool cache_wdl_on_ = false;       // update_cache_wdl_every > 0
 };
 
 #define SEARCH_FLAGS(X) \
     X(noise_on_) X(sharp_on_) X(contempt_on_) X(pruning_on_) X(descent_cap_on_) \
-    X(scout_on_)
+    X(scout_on_) X(cache_wdl_on_)
 
 // ChildDetail — used for introspection / Python bindings
 struct ChildDetail {
@@ -588,6 +590,7 @@ struct WalkUndo {
     }
 };
 
+// Single-threaded: every caller holds the GIL, so there are no locks.
 class MCTSTree {
 public:
     MCTSTree(const backend::Board& root_board,
@@ -708,6 +711,11 @@ public:
     static constexpr size_t kSharpDepths = 8;
     std::array<uint32_t, kSharpDepths> sharp_by_depth() const { return sharp_by_depth_; }
 
+    // Cache WDL blend this move: (checks that found the node due, writes)
+    std::pair<uint64_t, uint64_t> cache_wdl_stats() const {
+        return {cache_wdl_checks_, cache_wdl_writes_};
+    }
+
     // Stop state for this move: the "full" budget stop or a controller stop,
     // checked inside collect_many_leaves's own loop so stops land on exact
     // sim counts and can interrupt a mate-lock run.
@@ -799,6 +807,12 @@ private:
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
 
     ScoutStats scout_stats_;
+
+    float cache_wdl_alpha_ = 0.4f;   // 2 / (update_cache_wdl_ema_span + 1)
+    uint64_t cache_wdl_checks_ = 0;
+    uint64_t cache_wdl_writes_ = 0;
+    void maybe_blend_cache_wdl(MCTSNode* n);
+
     // The scout params as ScoutLimits, the default for scout_leaf.
     ScoutLimits scout_limits() const;
     // Runs the scout on a fresh leaf (board is its position) when the gate
@@ -847,8 +861,7 @@ private:
     };
     ControllerTrack ctrl_;
     CheckInFeatures build_check_in_features(LeaderStep& step) const;
-    // advances ctrl_ past one check-in; caller holds tree_mutex_ or is the
-    // (lock-free) collect loop
+    // advances ctrl_ past one check-in
     void commit_check_in_nolock(const LeaderStep& step);
 
     // Search-controller state for this search, reset by reset_early_stop.
@@ -881,7 +894,7 @@ private:
     // Backprop WDL along path (white-POV). Updates p_win/p_draw/p_loss and recomputes Q.
     // Visit increments happen during selection-time; backprop DOES NOT modify N.
     void back_up_along_path(MCTSNode* leaf, WDL wdl);           // locks internally
-    void back_up_along_path_nolock(MCTSNode* leaf, WDL wdl);    // assumes caller holds tree_mutex_
+    void back_up_along_path_nolock(MCTSNode* leaf, WDL wdl);
 
     // b is node's position
     void expand_with_uniform_priors_nolock(MCTSNode* node, const backend::Board& b);
@@ -917,7 +930,6 @@ private:
     // stops on it.
     void undo_blocked_path();
 
-    mutable std::mutex tree_mutex_;
 
 };
 
