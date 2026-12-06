@@ -67,7 +67,7 @@ def root_summary(tree):
 
 # the golden cases: (name, fen, params). No noise, so every run is identical.
 # vscale pinned to the settings the golden file was recorded with
-BASE = dict(c_puct=2.0, sims_max=1200, sims_min=300, dirichlet_eps=0.0,
+BASE = dict(c_puct=2.0, sims_max=1200, dirichlet_eps=0.0,
             pruning_factor=1.2, fpu_reduction=0.2, vscale=1.0, vscale_gate_q=0.0)
 GOLDEN_CASES = [
     ("start_es_off", START_FEN, BASE),

@@ -19,7 +19,7 @@ MATE_B_FEN = "8/8/8/8/8/1k6/3q4/K7 b - - 0 1"
 
 BASE = dict(c_puct=2.0, dirichlet_eps=0.0, fpu_reduction=0.2, vscale=1.0,
             vscale_gate_q=0.0)
-BOOST_FORCE = dict(BASE, sims_min=2000, sims_max=4000, sharp_boost=0.5, sharp_lo=0,
+BOOST_FORCE = dict(BASE, sims_max=4000, sharp_boost=0.5, sharp_lo=0,
                    sharp_hi=100000, sharp_M=50.0, qmm_force=True, qmm_gate=0,
                    qmm_min_visits=1)
 
@@ -55,7 +55,7 @@ def test_boost_and_force_counts_within_visits(fen, batch):
 @pytest.mark.parametrize("fen", [KQK_FEN, KRK_FEN, MATE_B_FEN])
 @pytest.mark.parametrize("batch", [8, 64])
 def test_wdl_never_negative_when_decided(fen, batch):
-    params = dict(BASE, sims_min=20000, sims_max=20000)
+    params = dict(BASE, sims_max=20000)
     tree = run_search(fen, params, infer=one_sided_infer, batch=batch, max_iters=40000)
     r = tree.root()
     assert r.n_done >= 10000

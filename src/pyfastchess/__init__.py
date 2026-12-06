@@ -29,6 +29,7 @@ raw_cache_stats = _core.raw_cache_stats
 priors_cache_stats = _core.priors_cache_stats
 priors_cache_clear = _core.priors_cache_clear
 priors_cache_wdl = _core.priors_cache_wdl
+priors_cache_override = _core.priors_cache_override
 FlatCache = _core.FlatCache
 
 # mate transposition table controls
@@ -100,6 +101,7 @@ __all__ = [
     "priors_cache_stats",
     "priors_cache_clear",
     "priors_cache_wdl",
+    "priors_cache_override",
     "FlatCache",
     "mate_tt_stats",
     "mate_tt_clear",

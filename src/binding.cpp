@@ -856,6 +856,8 @@ PYBIND11_MODULE(_core, m) {
              "leaf) and time over this tree's life.")
           .def("cache_wdl_stats", &MCTSTree::cache_wdl_stats,
                "Cache WDL blend this move: (checks, writes).")
+          .def("cache_priors_stats", &MCTSTree::cache_priors_stats,
+               "Cache priors this move: (checkpoints, top-4 writes, clears).")
           .def("get_ctrl_summary", [](const MCTSTree& t) {
                const auto& c = t.ctrl_summary();
                py::dict d;
@@ -1089,8 +1091,23 @@ PYBIND11_MODULE(_core, m) {
                     d["n_legal"] = e->n_legal;
                     d["tail_mass"] = float(e->tail_mass);
                     d["slots"] = slots;
+                    d["prior_n"] = e->prior_n;
+                    py::list top;
+                    for (int j = 0; j < FLAT_TOP && e->top_moves[j]; ++j)
+                         top.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
+                    d["top"] = top;
                     return d;
                }, py::arg("key"))
+               .def("update_priors", [](FlatCache& c, uint64_t key, uint32_t n,
+                                        const std::vector<uint16_t>& moves,
+                                        const std::vector<float>& shares) {
+                    if (moves.size() != shares.size())
+                         throw std::invalid_argument("update_priors: moves / shares mismatch");
+                    const BlendResult r = c.update_priors(
+                         key, n, moves.data(), shares.data(), static_cast<int>(moves.size()));
+                    return r == BlendResult::WRITTEN ? "written"
+                         : r == BlendResult::SKIPPED ? "skipped" : "miss";
+               }, py::arg("key"), py::arg("n"), py::arg("moves"), py::arg("shares"))
                .def("update_blend", [](FlatCache& c, uint64_t key, py::tuple wdl,
                                        uint32_t n, float alpha) {
                     const BlendResult r = c.update_blend(
@@ -1113,6 +1130,15 @@ PYBIND11_MODULE(_core, m) {
                                      e->blend_n);
           }, "Priors cache WDLs by key, white-POV: (nn_wdl, blend_wdl, blend_n), "
              "blend_wdl = nn_wdl while blend_n is 0. None on a miss.");
+          m.def("priors_cache_override", [](uint64_t key) -> py::object {
+               const FlatEntry* e = priors_cache().peek(key);
+               if (!e) return py::none();
+               py::list top;
+               for (int j = 0; j < FLAT_TOP && e->top_moves[j]; ++j)
+                    top.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
+               return py::make_tuple(e->prior_n, top);
+          }, "Priors cache override by key: (prior_n, [(packed_move, share/255)]), "
+             "the list empty when no override is set. None on a miss.");
 
           m.def("mate_tt_stats", []() {
                MateTTStats s = mate_tt_stats();

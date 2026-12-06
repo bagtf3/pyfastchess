@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(not os.path.isdir(CTRL_DIR), reason="no exported
 
 # controller on; agreement can't fire and locks are never extended unless a
 # test turns them on
-CTRL = dict(c_puct=2.0, sims_min=300, sims_max=1000, dirichlet_eps=0.0, fpu_reduction=0.2,
+CTRL = dict(c_puct=2.0, sims_max=1000, dirichlet_eps=0.0, fpu_reduction=0.2,
             ctrl_enable=True, ctrl_record=True, ctrl_s_thresh=1.01,
             ctrl_ext_sims=0)
 # every lock is extended (any D, any quality)
@@ -98,7 +98,7 @@ def test_check_in_features_match_python_boundaries():
 
     # B: no controller; Python lands on each boundary, as the collector does
     pf.priors_cache_clear(); pf.raw_cache_clear()
-    b = pf.MCTSTree(pf.Board(MID_FEN), c_puct=2.0, sims_min=300, sims_max=sims_max,
+    b = pf.MCTSTree(pf.Board(MID_FEN), c_puct=2.0, sims_max=sims_max,
                     dirichlet_eps=0.0, fpu_reduction=0.2)
     b.reset_early_stop()
     state = {"boundary": 100, "rows": []}
@@ -139,7 +139,7 @@ def test_sims_max_rounds_up_to_a_check_in_and_the_earliest_stop():
 
 
 def test_lock_is_accepted_and_exact():
-    tree, p = search(sims_min=100, sims_max=4000)
+    tree, p = search(sims_max=4000)
     n = tree.root().N
     assert tree.es_stop_reason == "lock" and n % 100 == 0 and n <= p["sims_max"]
     d = tree.root_child_details()

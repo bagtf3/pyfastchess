@@ -15,7 +15,8 @@
 // the other legal moves. clear() bumps a generation; entries of an older
 // generation are empty. Key 0 is never stored (the search's "no key").
 
-constexpr int FLAT_K = 41;
+constexpr int FLAT_K = 40;
+constexpr int FLAT_TOP = 4;   // most-visited moves kept by update_priors
 
 struct FlatSlot {
     uint16_t packed_move;
@@ -29,8 +30,15 @@ struct alignas(64) FlatEntry {
     f16 tail_mass;                           // raw prior mass not in slots
     uint8_t n_legal = 0;
     uint8_t n_stored = 0;
+    // A search's most-visited moves and their visit shares (out of 255), set
+    // when its top move differs from the top raw prior. prior_n is the n of
+    // the last write or clear (0 = none); top_moves[0] == 0 means no override.
+    uint16_t prior_n = 0;
+    uint16_t top_moves[FLAT_TOP] = {};
+    uint8_t top_shares[FLAT_TOP] = {};
     FlatSlot slots[FLAT_K];
 
+    bool has_override() const noexcept { return top_moves[0] != 0; }
     WDL nn_wdl() const noexcept { return WDL{float(nn_win), float(nn_draw), float(nn_loss)}; }
     WDL leaf_wdl() const noexcept {
         if (blend_n == 0) return nn_wdl();
@@ -62,6 +70,12 @@ public:
     // entry's blend: blend += alpha * (search - blend), seeded from the NN WDL.
     // Written only when n beats the last write's n (clamped to u16).
     BlendResult update_blend(uint64_t key, const WDL& search, uint32_t n, float alpha);
+    // The entry behind key, or null; no stats, no age touch.
+    const FlatEntry* peek(uint64_t key) const;
+    // Sets the entry's top-k visited moves and shares, or clears the override
+    // when k is 0. Written only when n beats prior_n (clamped to u16).
+    BlendResult update_priors(uint64_t key, uint32_t n, const uint16_t* moves,
+                              const float* shares, int k);
     void clear();
 
     size_t capacity() const { return n_buckets_ * ways_; }

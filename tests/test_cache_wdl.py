@@ -5,7 +5,7 @@ from search_harness import BASE, MID_FEN, run_search
 
 # MID_FEN with black to move
 BLACK_FEN = "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP1B1PPP/R2QKB1R b KQ - 0 9"
-ON = dict(BASE, sims_max=100, sims_min=1, update_cache_wdl_every=100,
+ON = dict(BASE, sims_max=100, update_cache_wdl_every=100,
           update_cache_wdl_ema_span=4)
 ALPHA = 2.0 / (4 + 1)
 

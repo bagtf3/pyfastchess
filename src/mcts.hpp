@@ -125,7 +125,6 @@ struct CollectResults {
     X(float, vscale_gate_q,            0.9f)                                \
     X(float, prior_uniform_eps,        0.05f)                               \
     X(float, prior_clip_max,           0.65f)                               \
-    X(int,   sims_min,                 400)                                 \
     X(int,   sims_max,                 800)                                 \
     X(float, dirichlet_eps,            0.0f)                                \
     X(float, dirichlet_alpha,          0.3f)                                \
@@ -167,7 +166,8 @@ struct CollectResults {
     X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)                                   \
     X(int,   update_cache_wdl_every,   0)                                   \
-    X(float, update_cache_wdl_ema_span, 4.0f)
+    X(float, update_cache_wdl_ema_span, 4.0f)                               \
+    X(bool,  update_cache_priors,      false)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -714,6 +714,11 @@ public:
         return {cache_wdl_checks_, cache_wdl_writes_};
     }
 
+    // Cache priors this move: (checkpoints reached, top-4 writes, clears)
+    std::tuple<uint64_t, uint64_t, uint64_t> cache_priors_stats() const {
+        return {cache_priors_checks_, cache_priors_writes_, cache_priors_clears_};
+    }
+
     // Stop state for this move: the "full" budget stop or a controller stop,
     // checked inside collect_many_leaves's own loop so stops land on exact
     // sim counts and can interrupt a mate-lock run.
@@ -811,6 +816,11 @@ private:
     uint64_t cache_wdl_writes_ = 0;
     void maybe_blend_cache_wdl(MCTSNode* n);
 
+    uint64_t cache_priors_checks_ = 0;
+    uint64_t cache_priors_writes_ = 0;
+    uint64_t cache_priors_clears_ = 0;
+    void maybe_update_cache_priors(MCTSNode* n);
+
     // The scout params as ScoutLimits, the default for scout_leaf.
     ScoutLimits scout_limits() const;
     // Runs the scout on a fresh leaf (board is its position) when the gate
@@ -905,8 +915,10 @@ private:
 
     // raw softmax priors (f16) over node's children, in movegen order
     std::vector<PriorEntry> build_priors(MCTSNode* node, const RawEntry* re) const;
-    // each child's search prior from its raw prior and this tree's params
-    void set_search_priors(MCTSNode::ChildEntry* run, size_t n) const;
+    // each child's search prior from its raw prior (or base, when given) and
+    // this tree's params
+    void set_search_priors(MCTSNode::ChildEntry* run, size_t n,
+                           const float* base = nullptr) const;
 
     // Noise internals
     void apply_root_noise(float eps, float alpha);

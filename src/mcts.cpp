@@ -1163,6 +1163,7 @@ void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
         assert(n->s->not_done > 0);
         --n->s->not_done;
         if (params_.cache_wdl_on_) maybe_blend_cache_wdl(n);
+        if (params_.update_cache_priors) maybe_update_cache_priors(n);
         if (prev && bounds_live) {
             bounds_live = n->update_bounds();
             if (bounds_live && n->zobrist)
@@ -1229,6 +1230,62 @@ void MCTSTree::maybe_blend_cache_wdl(MCTSNode* n) {
     if (r == BlendResult::WRITTEN) ++cache_wdl_writes_;
 }
 
+// At 200 completed backups (not the root, whose noise is still loud) and
+// every 400 after, compare the node's most-visited move with its top raw
+// prior. When they differ, the cache entry takes the top-4 visited moves and
+// their visit shares; when they agree, an override set earlier is cleared.
+// Either way only from more backups than the entry's last write or clear.
+void MCTSTree::maybe_update_cache_priors(MCTSNode* n) {
+    const int nd = n->s->n_done();
+    if (nd <= 0 || (nd % 400 != 0 && (nd != 200 || n == root_))) return;
+    if (n->is_terminal || n->is_proven() || n->zobrist == 0) return;
+    if (!n->children_have_priors || n->ordered_children.size() < 2) return;
+    ++cache_priors_checks_;
+    const FlatEntry* e = priors_cache().peek(n->zobrist);
+    if (!e || e->n_stored == 0) return;
+    const uint16_t n16 = static_cast<uint16_t>(std::min(nd, int{UINT16_MAX}));
+    if (n16 <= e->prior_n) return;
+
+    // children are re-sorted during search; find moves by packed move, and
+    // the top raw prior from the entry (stored in raw-prior order)
+    const uint16_t raw_top = e->slots[0].packed_move;
+    int raw_top_n = -1, total = 0;
+    int idx[FLAT_TOP];
+    int k = 0;
+    const auto& kids = n->ordered_children;
+    for (size_t i = 0; i < kids.size(); ++i) {
+        const int v = kids[i].s.n_done();
+        total += v;
+        if (kids[i].packed_move == raw_top) raw_top_n = v;
+        // insertion into the top-k by visits, first seen wins ties
+        int j = std::min(k, FLAT_TOP - 1);
+        if (k == FLAT_TOP && v <= kids[idx[j]].s.n_done()) continue;
+        while (j > 0 && kids[idx[j - 1]].s.n_done() < v) {
+            idx[j] = idx[j - 1];
+            --j;
+        }
+        idx[j] = static_cast<int>(i);
+        if (k < FLAT_TOP) ++k;
+    }
+    if (total <= 0) return;
+
+    BlendResult r;
+    if (raw_top_n >= kids[idx[0]].s.n_done()) {
+        const bool had = e->has_override();
+        r = priors_cache().update_priors(n->zobrist, nd, nullptr, nullptr, 0);
+        if (had && r == BlendResult::WRITTEN) ++cache_priors_clears_;
+        return;
+    }
+    uint16_t moves[FLAT_TOP];
+    float shares[FLAT_TOP];
+    for (int j = 0; j < k; ++j) {
+        moves[j] = kids[idx[j]].packed_move;
+        shares[j] = kids[idx[j]].s.n_done() / static_cast<float>(total);
+    }
+    r = priors_cache().update_priors(n->zobrist, nd, moves, shares, k);
+    if (r == BlendResult::WRITTEN) ++cache_priors_writes_;
+}
+
 // pairs are (packed_move, policy_idx) in movegen order
 // A fresh run of n entries for node's children; a run it held before is left
 // dead in the pool.
@@ -1270,6 +1327,50 @@ void MCTSTree::expand_with_uniform_priors(MCTSNode* node, const backend::Board& 
                                           const chess::Movelist& ml) {
     if (!node) return;
     fill_uniform_children(node, b.packed_pairs_from_moves(ml));
+}
+
+// The override's blend weight, by the n its top-4 shares were written at.
+static float cache_priors_weight(int n) {
+    return n >= 1600 ? 0.75f : n >= 800 ? 0.5f : n >= 400 ? 0.33f : 0.25f;
+}
+
+// The raw priors blended toward the search's composite: the entry's top-4
+// moves at their visit shares, every other move at its raw prior scaled to
+// the rest of the visits. The raw priors themselves are left as they are.
+static void cache_priors_base(const FlatEntry& e, const MCTSNode::ChildEntry* run,
+                              int n, float* out) {
+    float comp[256];
+    bool top[256];
+    float shares = 0.0f;
+    for (int j = 0; j < FLAT_TOP; ++j) shares += e.top_shares[j] / 255.0f;
+    float rest_raw = 0.0f;
+    int n_rest = 0;
+    for (int i = 0; i < n; ++i) {
+        top[i] = false;
+        for (int j = 0; j < FLAT_TOP && e.top_moves[j]; ++j) {
+            if (run[i].packed_move == e.top_moves[j]) {
+                comp[i] = e.top_shares[j] / 255.0f;
+                top[i] = true;
+                break;
+            }
+        }
+        if (!top[i]) {
+            rest_raw += float(run[i].raw_prior);
+            ++n_rest;
+        }
+    }
+    const float rest = std::max(0.0f, 1.0f - shares);
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        if (!top[i])
+            comp[i] = rest_raw > 0.0f ? float(run[i].raw_prior) * rest / rest_raw
+                                      : rest / static_cast<float>(n_rest);
+        sum += comp[i];
+    }
+    const float w = cache_priors_weight(e.prior_n);
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (int i = 0; i < n; ++i)
+        out[i] = (1.0f - w) * float(run[i].raw_prior) + w * comp[i] * inv;
 }
 
 // Expands a node with no children from its priors-cache entry. The stored
@@ -1325,7 +1426,13 @@ bool MCTSTree::expand_from_cache(MCTSNode* node, const FlatEntry& e,
         run[ns + t].packed_move = tail[t];
         run[ns + t].raw_prior   = share;
     }
-    set_search_priors(run, static_cast<size_t>(n));
+    if (params_.update_cache_priors && e.has_override()) {
+        float base[256];
+        cache_priors_base(e, run, n, base);
+        set_search_priors(run, static_cast<size_t>(n), base);
+    } else {
+        set_search_priors(run, static_cast<size_t>(n));
+    }
 
     node->is_expanded = true;
     node->children_have_priors = true;
@@ -1656,21 +1763,23 @@ MCTSTree::build_priors(MCTSNode* node, const RawEntry* re) const
 // prior_uniform_eps and the amount needed to pull the top prior down to
 // prior_clip_max (only with 5+ moves). Convex, so the priors still sum to 1.
 // Both expansion paths (NN result and priors-cache hit) go through here.
-void MCTSTree::set_search_priors(MCTSNode::ChildEntry* run, size_t n) const {
+void MCTSTree::set_search_priors(MCTSNode::ChildEntry* run, size_t n,
+                                 const float* base) const {
     if (n == 0) return;
+    auto p = [&](size_t i) { return base ? base[i] : float(run[i].raw_prior); };
     const float k = static_cast<float>(n);
     const float u = 1.0f / k;
     float eps = params_.prior_uniform_eps;
     if (params_.prior_clip_max < 1.0f && k >= 5.0f) {
         float top = 0.0f;
-        for (size_t i = 0; i < n; ++i) top = std::max(top, float(run[i].raw_prior));
+        for (size_t i = 0; i < n; ++i) top = std::max(top, p(i));
         if (top > params_.prior_clip_max && top > u)
             eps = std::max(eps, (top - params_.prior_clip_max) / (top - u));
     }
     const float one_minus = 1.0f - std::max(eps, 0.0f);
     const float eu = std::max(eps, 0.0f) * u;
     for (size_t i = 0; i < n; ++i)
-        run[i].prior = one_minus * float(run[i].raw_prior) + eu;
+        run[i].prior = one_minus * p(i) + eu;
 }
 
 
@@ -1999,6 +2108,7 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
 void MCTSTree::reset_early_stop() {
     cache_wdl_checks_ = 0;
     cache_wdl_writes_ = 0;
+    cache_priors_checks_ = cache_priors_writes_ = cache_priors_clears_ = 0;
     es_tripped_ = false;
     es_stop_reason_.clear();
     ctrl_ = ControllerTrack{};

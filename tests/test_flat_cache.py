@@ -5,12 +5,12 @@ import pyfastchess as pf
 
 from search_harness import BASE, run_search
 
-FLAT_K = 41
+FLAT_K = 40
 # 218 legal moves
 BIG_FEN = "R6R/3Q4/1Q4Q1/4Q3/2Q4Q/Q4Q2/pp1Q4/kBNN1KB1 w - - 0 1"
 # 66 legal moves, 40 of them promotions
 PROMO_FEN = "1r1r1r2/P1P1P1P1/8/8/8/3Q4/8/K6k w - - 0 1"
-ONE = dict(BASE, sims_max=1, sims_min=1)
+ONE = dict(BASE, sims_max=1)
 
 
 def nn_and_hit_roots(fen):
