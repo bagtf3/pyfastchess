@@ -1,6 +1,6 @@
 """The flat priors cache: a cache hit on a position with more legal moves than
 FLAT_K slots expands every legal move exactly once, and the FlatCache's own
-rules (eviction, generation wrap, key 0, the blend n guard)."""
+rules (eviction, generation wrap, key 0)."""
 import pyfastchess as pf
 
 from search_harness import BASE, run_search
@@ -86,7 +86,7 @@ def test_evicts_oldest_and_a_hit_refreshes():
     assert c.evictions == 1
 
 
-def test_equal_age_evicts_lowest_blend_n():
+def test_equal_age_evicts_lowest_prior_n():
     # 128 buckets, so the age clock ticks every 16 inserts: these 9 share an age
     c = pf.FlatCache(1024, 8, False)
     ks = [(i << 7) | 5 for i in range(1, 9)]   # all in bucket 5
@@ -94,7 +94,7 @@ def test_equal_age_evicts_lowest_blend_n():
         put(c, k)
     for i, k in enumerate(ks):
         if i != 4:
-            assert c.update_blend(k, WDL, 100 * (i + 1), 0.4) == "written"
+            assert c.update_priors(k, 400 * (i + 1), [2], [0.9]) == "written"
     put(c, (9 << 7) | 5)
     assert c.lookup(ks[4]) is None   # the one entry with no search knowledge
     assert all(c.lookup(k) is not None for k in ks[:4] + ks[5:])
@@ -129,20 +129,7 @@ def test_key_zero_is_never_stored():
     c = pf.FlatCache(16, 8, True)
     put(c, 0)
     assert c.size == 0 and c.lookup(0) is None
-    assert c.update_blend(0, WDL, 100, 0.4) == "miss"
-
-
-def test_blend_n_guard_and_clamp():
-    c = pf.FlatCache(16, 8, True)
-    k = key(1, 0, 5)
-    put(c, k)
-    assert c.update_blend(k, (0.9, 0.1, 0.0), 100, 0.4) == "written"
-    assert c.update_blend(k, (0.9, 0.1, 0.0), 100, 0.4) == "skipped"
-    assert c.update_blend(k, (0.9, 0.1, 0.0), 99, 0.4) == "skipped"
-    assert c.update_blend(k, (0.9, 0.1, 0.0), 70000, 0.4) == "written"
-    assert c.lookup(k)["blend_n"] == 65535
-    assert c.update_blend(k, (0.9, 0.1, 0.0), 70000, 0.4) == "skipped"
-    assert c.update_blend(key(1, 0, 6), WDL, 100, 0.4) == "miss"
+    assert c.update_priors(0, 400, [2], [0.9]) == "miss"
 
 
 def test_top_k_slots_and_tail_mass():

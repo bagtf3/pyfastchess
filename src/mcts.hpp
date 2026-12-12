@@ -87,21 +87,27 @@ struct CollectResults {
 //   root visits; needs a two-head model. Without it a search stops only at
 //   sims_max ("full"). sims_max is
 //   rounded up to a check-in and held at ctrl_min_stop or more, and no search
-//   stops below ctrl_min_stop. advance_root never reuses a subtree while it
-//   is on (not even the forced matelock reuse). Rules, at each check-in:
+//   stops below ctrl_min_stop. Rules, at each check-in:
 //   - ctrl: stability >= ctrl_s_thresh and quality >= ctrl_q_thresh on
 //     ctrl_agree_consec straight check-ins with the same leader stops.
-//   - lock: exact visit dominance (leader N - runner-up N > sims_max - root N,
-//     always true at sims_max unless the two are tied). With an extension
-//     left (ctrl_ext_max per move), a lock is rejected when D <
+//   - lock: visit dominance by root pruning's own rule (prune_slack): the
+//     runner-up is further behind than pruning lets it catch up, always true
+//     at sims_max unless the two are tied. A lock is rejected when D <
 //     ctrl_ext_d_max and quality < ctrl_ext_q0 - max(0, |Q| -
 //     ctrl_ext_absq0) * ctrl_ext_slope (|Q|, D: the root's unscaled search
-//     value): sims_max rises by ctrl_ext_sims (0 = never) and the ctrl
-//     streak restarts. Otherwise it stops. The leader at the first rejected
-//     lock is kept in the summary. An extension lowers pruning_factor to
-//     ctrl_ext_pruning (when pruning is on and set higher) so the extra
-//     sims reach more candidates; the next reset_early_stop puts the move's
-//     own value back.
+//     value). On the first rejection of a tree, with a rebuild left
+//     (ctrl_ext_rebuilds per move), the search stops with "rebuild": the
+//     caller calls rebuild_root, which starts the move over on the cache as
+//     the first tree left it. With ctrl_rebuild_lock, an accepted lock
+//     rebuilds too. A tree still running at ctrl_rebuild_deadline root visits
+//     (0 = no deadline) with a rebuild left rebuilds the same way. Else,
+//     with an extension left (ctrl_ext_max per move), sims_max rises by
+//     ctrl_ext_sims (0 = never) and the ctrl streak restarts. Otherwise it
+//     stops. The leader at the first rejected lock is kept in the summary,
+//     and the leader the first rebuild threw away in rebuild_track. An
+//     extension lowers pruning_factor to ctrl_ext_pruning (when pruning is
+//     on and set higher) so the extra sims reach more candidates; the next
+//     reset_early_stop puts the move's own value back.
 //   ctrl_record keeps every check-in for get_ctrl_record; checkin_break makes
 //   collect_many_leaves return at each check-in.
 // sticky_bounds: a proven node (lo == hi) is an exact leaf below the root,
@@ -117,6 +123,10 @@ struct CollectResults {
 //   proof sets the leaf's bounds and its mate_tt() entry; with sticky_bounds
 //   the leaf is then exact and never reaches the network, without it the leaf
 //   is evaluated as usual and only the bounds are kept.
+// cache_priors_start: S > 0 turns on the cache priors override (0 = off). A
+//   node checks in at S, 2S, 4S and, from S on, every 100 completed backups
+//   to 1000, every 200 to 2000 and every 400 after. An override written at n < 2S blends in at 0.25, below 4S at
+//   0.33, else 0.5.
 #define SEARCH_PARAMS(X)                                                    \
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
@@ -128,7 +138,6 @@ struct CollectResults {
     X(int,   sims_max,                 800)                                 \
     X(float, dirichlet_eps,            0.0f)                                \
     X(float, dirichlet_alpha,          0.3f)                                \
-    X(bool,  tree_reuse,               true)                                \
     X(int,   tree_descent_cap,         1000)                                \
     X(std::vector<int>, tree_resort_thresholds,                             \
       (std::vector<int>{250, 1500, 5000}))                                  \
@@ -152,6 +161,8 @@ struct CollectResults {
     X(float, ctrl_q_thresh,            0.98f)                               \
     X(int,   ctrl_agree_consec,        2)                                   \
     X(int,   ctrl_ext_max,             2)                                   \
+    X(int,   ctrl_ext_rebuilds,        0)                                   \
+    X(int,   ctrl_rebuild_deadline,    800)                                     X(bool,  ctrl_rebuild_lock,        false)                               \
     X(int,   ctrl_ext_sims,            2000)                                \
     X(float, ctrl_ext_d_max,           0.9f)                                \
     X(float, ctrl_ext_q0,              0.7f)                                \
@@ -165,9 +176,7 @@ struct CollectResults {
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)                                   \
-    X(int,   update_cache_wdl_every,   0)                                   \
-    X(float, update_cache_wdl_ema_span, 4.0f)                               \
-    X(bool,  update_cache_priors,      false)
+    X(int,   cache_priors_start,       0)
 
 struct SearchParams {
 #define X(type, name, def) type name = def;
@@ -182,12 +191,11 @@ struct SearchParams {
     bool pruning_on_ = false;         // pruning_factor > 0
     bool descent_cap_on_ = false;     // tree_descent_cap > 0
     bool scout_on_ = false;           // scout_plies > 0
-    bool cache_wdl_on_ = false;       // update_cache_wdl_every > 0
 };
 
 #define SEARCH_FLAGS(X) \
     X(noise_on_) X(sharp_on_) X(contempt_on_) X(pruning_on_) X(descent_cap_on_) \
-    X(scout_on_) X(cache_wdl_on_)
+    X(scout_on_)
 
 // ChildDetail — used for introspection / Python bindings
 struct ChildDetail {
@@ -516,7 +524,6 @@ struct MCTSNode {
 };
 
 static_assert(std::is_trivially_destructible_v<MCTSNode>, "pool nodes are never destroyed");
-static_assert(std::is_trivially_copyable_v<MCTSNode>, "compaction copies nodes");
 static_assert(offsetof(MCTSNode::ChildEntry, s) == 0, "entry_in_parent");
 
 // A tree's storage: nodes ("bodies") and child entries ("slots") in fixed
@@ -540,9 +547,6 @@ struct TreePools {
     // n consecutive slots, default-initialised.
     ChildEntry* new_run(size_t n);
     void reset();
-    // Carries old's lifetime counters (peaks, block allocations and frees,
-    // resets) into these pools, which are about to replace old.
-    void inherit_counters(const TreePools& old) noexcept;
 
     // Usage, for tuning block sizes: in use now, blocks held, peaks since the
     // tree was built, and block allocations and frees over its life.
@@ -623,9 +627,6 @@ public:
     static constexpr int kMaxCacheMisses = 3;
     // cap on descents in flight at once: the root's not_done is a u8
     static constexpr int kMaxInFlight = 255;
-    // a reused tree is compacted once its pools hold this many times more
-    // nodes than its root has visits
-    static constexpr int kCompactFactor = 16;
 
     uint64_t requeued_after_miss = 0;
 
@@ -662,7 +663,6 @@ public:
     MCTSNode* root() { return root_; }
     const MCTSNode* root() const { return root_; }
     TreePools::Stats pool_stats() const { return pools_.stats(); }
-    size_t compactions() const { return compactions_; }
     const backend::Board& root_board() const { return root_board_; }
     // the contempt factor q_eff and select_q take: zero until latched
     float contempt_k() const {
@@ -709,12 +709,7 @@ public:
     static constexpr size_t kSharpDepths = 8;
     std::array<uint32_t, kSharpDepths> sharp_by_depth() const { return sharp_by_depth_; }
 
-    // Cache WDL blend this move: (checks that found the node due, writes)
-    std::pair<uint64_t, uint64_t> cache_wdl_stats() const {
-        return {cache_wdl_checks_, cache_wdl_writes_};
-    }
-
-    // Cache priors this move: (checkpoints reached, top-4 writes, clears)
+    // Cache priors this move: (checkpoints reached, top writes, clears)
     std::tuple<uint64_t, uint64_t, uint64_t> cache_priors_stats() const {
         return {cache_priors_checks_, cache_priors_writes_, cache_priors_clears_};
     }
@@ -741,7 +736,7 @@ public:
         uint8_t rule = 0;
     };
     static constexpr uint8_t CTRL_RULE_NONE = 0, CTRL_RULE_CTRL = 1, CTRL_RULE_LOCK = 2,
-        CTRL_RULE_EXTEND = 3;
+        CTRL_RULE_EXTEND = 3, CTRL_RULE_REBUILD = 4;
     const std::vector<CtrlRow>& ctrl_rows() const { return ctrl_rows_; }
     const SearchContextFeatures& ctrl_context() const { return ctrl_context_; }
 
@@ -763,6 +758,17 @@ public:
         std::vector<CtrlRejection> rejections;   // one per extension, in order
     };
     const CtrlSummary& ctrl_summary() const { return ctrl_sum_; }
+    // Rebuilds this move: how many, the leader the first one threw away,
+    // and the root visits of the trees they threw away.
+    struct RebuildTrack {
+        int n = 0;
+        uint16_t rejected = 0;
+        int sims = 0;
+    };
+    const RebuildTrack& rebuild_track() const { return rb_; }
+    // After a "rebuild" stop: drops the tree and restarts the move's search
+    // at the same root, controller and all.
+    void rebuild_root();
     // Median ns of one check-in build plus snapshot, tracking left unchanged.
     double bench_search_check_in_features(int reps);
 
@@ -781,10 +787,8 @@ private:
     // A fresh root at b in pools_, with stats reset.
     void make_root(const backend::Board& b);
     void start_new_move();
-    // Copies the subtree under root_ into fresh pools, so a reused tree drops
-    // the dead nodes of the moves it left behind.
-    void compact_pools();
-    size_t compactions_ = 0;
+    // Drops the whole tree and starts over at b with an unexpanded root.
+    void fresh_root(const backend::Board& b);
     SearchParams params_;
     std::vector<MCTSNode*> last_path_;
     std::vector<uint8_t> last_path_kind_;   // parallel to last_path_: 0=normal, 1=boosted, 2=forced
@@ -810,11 +814,6 @@ private:
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
 
     ScoutStats scout_stats_;
-
-    float cache_wdl_alpha_ = 0.4f;   // 2 / (update_cache_wdl_ema_span + 1)
-    uint64_t cache_wdl_checks_ = 0;
-    uint64_t cache_wdl_writes_ = 0;
-    void maybe_blend_cache_wdl(MCTSNode* n);
 
     uint64_t cache_priors_checks_ = 0;
     uint64_t cache_priors_writes_ = 0;
@@ -877,13 +876,16 @@ private:
     int ctrl_next_boundary_ = CTRL_CHECK_EVERY;
     int ctrl_streak_ = 0;              // straight agreeing check-ins on one leader
     uint16_t ctrl_streak_leader_ = 0;
-    int ctrl_ext_ = 0;                 // extensions used this move
+    int ctrl_ext_ = 0;                 // extensions used this tree
+    RebuildTrack rb_;
     uint16_t ctrl_rejected_ = 0;       // leader at the first rejected lock
     float ctrl_pruning_restore_ = -1.0f;  // pruning_factor before an extension; -1 = untouched
     std::vector<CtrlRow> ctrl_rows_;
     CtrlSummary ctrl_sum_;
     SearchContextFeatures ctrl_context_{};
     void ctrl_check_in(int root_n);
+    // the search state reset_early_stop and rebuild_root both start over
+    void reset_search_state();
     // a lock (or sims_max): accept, extend once, or take the emergency extension
     void ctrl_lock(uint16_t leader, float qual, float q, float d);
     void ctrl_raise_sims_max(int extra);
@@ -911,8 +913,6 @@ private:
     bool expand_from_cache(MCTSNode* node, const FlatEntry& e,
                            const chess::Movelist& moves, uint64_t key);
     
-    void filter_queues_for_new_root(MCTSNode* new_root, uint32_t new_epoch);
-
     // raw softmax priors (f16) over node's children, in movegen order
     std::vector<PriorEntry> build_priors(MCTSNode* node, const RawEntry* re) const;
     // each child's search prior from its raw prior (or base, when given) and
@@ -927,11 +927,6 @@ private:
     // tree_resort_thresholds. Tiered so long searches (validation runs at high
     // sim budgets) keep the ordering fresh instead of freezing it at the first.
     void maybe_resort_by_visits(MCTSNode* node);
-
-    // Qema / Qdelta_sign / visit_share are maintained only at root+1, so a
-    // subtree promoted by advance_root arrives with none. Seed them from N, W
-    // and Q, which are tracked at every depth. Must run on every reuse.
-    void seed_new_root_plus_one();
 
     CollectCounts collect_one_leaf_tagged();
 

@@ -16,10 +16,10 @@
 //
 // priors_cache()      FlatCache, 8-way, two-choice (size in priors_cache()).
 //                     Stores the top FLAT_K raw priors + tail mass, the NN WDL
-//                     and the search blend, keyed by the salted cache key.
-//                     Persists for the whole session; shared across all trees
-//                     in this process. Written by apply_result on first NN
-//                     resolution; the blend by update_cache_wdl_every.
+//                     and the search's top-moves override, keyed by the salted
+//                     cache key. Persists for the whole session; shared across
+//                     all trees in this process. Written by apply_result on
+//                     first NN resolution; the override by cache_priors_start.
 //
 // mate_tt()           Fixed-size 2-way MateTT.
 //                     Stores proven bounds and mate_scout disproofs keyed by

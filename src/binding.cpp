@@ -854,10 +854,8 @@ PYBIND11_MODULE(_core, m) {
                return d;
           }, "Mate scout calls, nodes, proofs (wins / losses, STM-POV at the "
              "leaf) and time over this tree's life.")
-          .def("cache_wdl_stats", &MCTSTree::cache_wdl_stats,
-               "Cache WDL blend this move: (checks, writes).")
           .def("cache_priors_stats", &MCTSTree::cache_priors_stats,
-               "Cache priors this move: (checkpoints, top-4 writes, clears).")
+               "Cache priors this move: (checkpoints, top writes, clears).")
           .def("get_ctrl_summary", [](const MCTSTree& t) {
                const auto& c = t.ctrl_summary();
                py::dict d;
@@ -874,12 +872,23 @@ PYBIND11_MODULE(_core, m) {
                     rej.append(py::make_tuple(backend::Board::uci_from_packed(r.leader),
                                               r.stab, r.qual, r.q, r.d));
                d["rejections"] = rej;
+               const auto& rb = t.rebuild_track();
+               d["rb"] = rb.n;
+               d["rb_rejected"] = rb.rejected ? backend::Board::uci_from_packed(rb.rejected)
+                                              : "";
+               d["rb_sims"] = rb.sims;
+               d["policy_writes"] = std::get<1>(t.cache_priors_stats());
                return d;
           }, "This search's controller in brief: check-ins, ms inside check-ins, "
              "sims_max before extensions, ext (extensions used), the first "
              "rejected leader's uci, latest stability and quality, check-ins with "
-             "the top two tied on visits, and per rejected lock (leader uci, "
-             "stab, qual, root STM Q, D).")
+             "the top two tied on visits, per rejected lock (leader uci, stab, "
+             "qual, root STM Q, D), rb (rebuilds this move), the leader the first "
+             "rebuild threw away, rb_sims (root visits thrown away) and "
+             "policy_writes (cache priors writes this move, every tree).")
+          .def("rebuild_root", &MCTSTree::rebuild_root,
+               "After a \"rebuild\" stop: drop the tree and restart the move's "
+               "search at the same root, controller and all.")
           .def("get_ctrl_record", [](const MCTSTree& t) {
                const auto& rows = t.ctrl_rows();
                const py::ssize_t n = static_cast<py::ssize_t>(rows.size());
@@ -1079,15 +1088,13 @@ PYBIND11_MODULE(_core, m) {
                .def("lookup", [](FlatCache& c, uint64_t key) -> py::object {
                     const FlatEntry* e = c.lookup(key);
                     if (!e) return py::none();
-                    const WDL w = e->nn_wdl(), b = e->leaf_wdl();
+                    const WDL w = e->nn_wdl();
                     py::list slots;
                     for (int j = 0; j < e->n_stored; ++j)
                          slots.append(py::make_tuple(e->slots[j].packed_move,
                                                      float(e->slots[j].raw_prior)));
                     py::dict d;
                     d["nn_wdl"] = py::make_tuple(w.win, w.draw, w.loss);
-                    d["leaf_wdl"] = py::make_tuple(b.win, b.draw, b.loss);
-                    d["blend_n"] = e->blend_n;
                     d["n_legal"] = e->n_legal;
                     d["tail_mass"] = float(e->tail_mass);
                     d["slots"] = slots;
@@ -1096,6 +1103,10 @@ PYBIND11_MODULE(_core, m) {
                     for (int j = 0; j < FLAT_TOP && e->top_moves[j]; ++j)
                          top.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
                     d["top"] = top;
+                    py::list raw;
+                    for (int j = 0; j < FLAT_TOP; ++j)
+                         raw.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
+                    d["top_raw"] = raw;
                     return d;
                }, py::arg("key"))
                .def("update_priors", [](FlatCache& c, uint64_t key, uint32_t n,
@@ -1108,28 +1119,10 @@ PYBIND11_MODULE(_core, m) {
                     return r == BlendResult::WRITTEN ? "written"
                          : r == BlendResult::SKIPPED ? "skipped" : "miss";
                }, py::arg("key"), py::arg("n"), py::arg("moves"), py::arg("shares"))
-               .def("update_blend", [](FlatCache& c, uint64_t key, py::tuple wdl,
-                                       uint32_t n, float alpha) {
-                    const BlendResult r = c.update_blend(
-                         key, WDL{wdl[0].cast<float>(), wdl[1].cast<float>(),
-                                  wdl[2].cast<float>()}, n, alpha);
-                    return r == BlendResult::WRITTEN ? "written"
-                         : r == BlendResult::SKIPPED ? "skipped" : "miss";
-               }, py::arg("key"), py::arg("wdl"), py::arg("n"), py::arg("alpha"))
                .def("clear", &FlatCache::clear)
                .def_property_readonly("capacity", &FlatCache::capacity)
                .def_property_readonly("size", &FlatCache::size)
                .def_property_readonly("evictions", &FlatCache::evictions);
-          m.def("priors_cache_wdl", [](uint64_t key) -> py::object {
-               const FlatEntry* e = priors_cache().lookup(key);
-               if (!e) return py::none();
-               const WDL b = e->leaf_wdl();
-               const WDL w = e->nn_wdl();
-               return py::make_tuple(py::make_tuple(w.win, w.draw, w.loss),
-                                     py::make_tuple(b.win, b.draw, b.loss),
-                                     e->blend_n);
-          }, "Priors cache WDLs by key, white-POV: (nn_wdl, blend_wdl, blend_n), "
-             "blend_wdl = nn_wdl while blend_n is 0. None on a miss.");
           m.def("priors_cache_override", [](uint64_t key) -> py::object {
                const FlatEntry* e = priors_cache().peek(key);
                if (!e) return py::none();
@@ -1139,6 +1132,20 @@ PYBIND11_MODULE(_core, m) {
                return py::make_tuple(e->prior_n, top);
           }, "Priors cache override by key: (prior_n, [(packed_move, share/255)]), "
              "the list empty when no override is set. None on a miss.");
+          m.def("priors_cache_set_override", [](const std::string& fen, uint64_t key,
+                                                uint32_t n,
+                                                const std::vector<std::string>& ucis,
+                                                const std::vector<float>& shares) {
+               if (ucis.size() != shares.size())
+                    throw std::invalid_argument("moves / shares mismatch");
+               backend::Board b(fen);
+               std::vector<uint16_t> moves;
+               for (const auto& u : ucis) moves.push_back(b.packed_from_uci(u));
+               return priors_cache().update_priors(key, n, moves.data(), shares.data(),
+                                                   static_cast<int>(moves.size()))
+                      == BlendResult::WRITTEN;
+          }, "Tests: write a top-moves override (UCI moves of the position at fen) into "
+             "the priors cache entry for key.");
 
           m.def("mate_tt_stats", []() {
                MateTTStats s = mate_tt_stats();
@@ -1249,7 +1256,8 @@ PYBIND11_MODULE(_core, m) {
           m.attr("CTRL_CHECK_EVERY") = CTRL_CHECK_EVERY;
           m.attr("CTRL_RULES") = std::map<int, std::string>{
                {MCTSTree::CTRL_RULE_NONE, "none"}, {MCTSTree::CTRL_RULE_CTRL, "ctrl"},
-               {MCTSTree::CTRL_RULE_LOCK, "lock"}, {MCTSTree::CTRL_RULE_EXTEND, "extend"}};
+               {MCTSTree::CTRL_RULE_LOCK, "lock"}, {MCTSTree::CTRL_RULE_EXTEND, "extend"},
+               {MCTSTree::CTRL_RULE_REBUILD, "rebuild"}};
           m.def("_load_search_controller", &load_controller,
                py::arg("init_path"), py::arg("step_path"), py::arg("cache_rows"),
                py::arg("two_head"),

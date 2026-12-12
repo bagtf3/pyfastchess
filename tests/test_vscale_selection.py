@@ -27,7 +27,7 @@ STALE = "8/8/8/8/8/8/2Q5/k2K4 w - - 0 1"
 MATED_NEXT = "k7/3Q4/1K5p/8/8/8/8/8 b - - 0 1"
 
 PARAMS = dict(c_puct=2.0, sims_max=600, dirichlet_eps=0.0, fpu_reduction=0.2,
-              contempt_fight_c=0.0, tree_reuse=True, vscale_gate_q=0.0)
+              contempt_fight_c=0.0, vscale_gate_q=0.0)
 TOL = 1e-5
 
 
@@ -120,28 +120,6 @@ def test_changing_vscale_changes_selection_only():
     tree.set_params(vscale=1.0)
     for key, sel in tree.select_values().items():
         assert sel == pytest.approx(q_of(tree, key), abs=TOL)
-
-
-def test_reused_root_keeps_totals_and_split():
-    tree = search(MATED_NEXT, 0.5)
-    keep = None
-    for cd in tree.root_child_details():
-        if cd.n_done < 20:
-            continue
-        a, t = split(tree, cd.uci)
-        if abs(t) > TOL and abs(a) > TOL:
-            keep = (cd.uci, cd.n_done, cd.win, cd.draw, cd.loss, cd.Q, a, t)
-            break
-    assert keep is not None, "no child with mixed results; widen the search"
-    uci, n_done, win, draw, loss, q, a, t = keep
-    tree.set_params(vscale=0.5)
-    assert tree.advance_root(uci)
-    r = tree.root()
-    assert r.n_done == n_done and r.Q == pytest.approx(q, abs=TOL)
-    assert (r.p_win / n_done, r.p_draw / n_done, r.p_loss / n_done) == pytest.approx(
-        (win, draw, loss), abs=TOL)
-    a2, t2 = split(tree, "root")
-    assert (a2, t2) == pytest.approx((a, t), abs=TOL)
 
 
 def test_exports_and_controller_inputs_are_raw():

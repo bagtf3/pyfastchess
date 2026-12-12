@@ -165,6 +165,66 @@ def test_ctrl_ext_max_zero_never_extends():
     tree, _ = search(sims_max=600, ctrl_ext_max=0, **EXTEND_ALWAYS)
     assert tree.es_stop_reason == "lock" and "extend" not in rules(tree)
     assert tree.get_ctrl_summary()["ext"] == 0
+    assert tree.get_ctrl_summary()["rb"] == 0
+
+
+def test_rebuild_starts_over_then_extends():
+    tree, p = search(sims_max=600, ctrl_ext_max=1, ctrl_ext_rebuilds=1, **EXTEND_ALWAYS)
+    assert tree.es_stop_reason == "rebuild" and rules(tree)[-1] == "rebuild"
+    first_n = tree.root().N
+    leader = tree.best()[0]
+    s = tree.get_ctrl_summary()
+    assert s["rb"] == 1 and s["rb_rejected"] == leader and s["ext"] == 0
+    tree.rebuild_root()
+    assert tree.root().N == 0 and not tree.es_tripped
+    assert tree.get_ctrl_record()["rule"].size == 0
+    tree = run_search(None, None, tree=tree)
+    s = tree.get_ctrl_summary()
+    # the rebuilt tree's first rejection extends; one rebuild per move
+    assert s["rb"] == 1 and s["rb_sims"] == first_n and s["rb_rejected"] == leader
+    assert rules(tree).count("extend") == 1 and "rebuild" not in rules(tree)
+    assert tree.es_stop_reason == "lock"
+    tree.reset_early_stop()
+    s = tree.get_ctrl_summary()
+    assert s["rb"] == 0 and s["rb_sims"] == 0 and s["rb_rejected"] == ""
+
+
+def test_rebuild_at_deadline():
+    tree, p = search(sims_max=2000, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=300,
+                     ctrl_ext_q0=-1.0)
+    assert tree.es_stop_reason == "rebuild" and tree.root().N == 300
+    leader = tree.best()[0]
+    tree.rebuild_root()
+    tree = run_search(None, None, tree=tree)
+    s = tree.get_ctrl_summary()
+    assert s["rb"] == 1 and s["rb_sims"] == 300 and s["rb_rejected"] == leader
+    assert "rebuild" not in rules(tree) and tree.es_stop_reason == "lock"
+
+
+def test_rebuild_at_lock():
+    # no rejections and no deadline: only an accepted lock can rebuild
+    tree, p = search(sims_max=300, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=0,
+                     ctrl_ext_q0=-1.0)
+    assert tree.es_stop_reason == "lock" and tree.get_ctrl_summary()["rb"] == 0
+    tree, p = search(sims_max=300, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=0,
+                     ctrl_ext_q0=-1.0, ctrl_rebuild_lock=True)
+    assert tree.es_stop_reason == "rebuild" and tree.root().N == 300
+    leader = tree.best()[0]
+    tree.rebuild_root()
+    tree = run_search(None, None, tree=tree)
+    s = tree.get_ctrl_summary()
+    assert s["rb"] == 1 and s["rb_sims"] == 300 and s["rb_rejected"] == leader
+    assert "rebuild" not in rules(tree) and tree.es_stop_reason == "lock"
+
+
+def test_lock_follows_root_pruning():
+    tree, p = search(sims_max=4000, pruning_factor=1.5)
+    n = tree.root().N
+    assert tree.es_stop_reason == "lock"
+    d = tree.root_child_details()
+    remaining = max(10, p["sims_max"] - n)
+    slack = remaining if remaining < 100 else remaining / 1.5
+    assert d[0].N - d[1].N > slack or n == p["sims_max"]
 
 
 def test_one_leader_everywhere():

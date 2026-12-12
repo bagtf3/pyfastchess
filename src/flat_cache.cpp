@@ -1,6 +1,7 @@
 #include "flat_cache.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <iterator>
 #include <stdexcept>
 
 FlatCache::FlatCache(size_t capacity, int ways, bool two_choice)
@@ -56,7 +57,7 @@ ptrdiff_t FlatCache::free_slot(size_t b) const {
     return -1;
 }
 
-// the better victim of `best` and bucket b's slots: oldest, then lower blend_n
+// the better victim of `best` and bucket b's slots: oldest, then lower prior_n
 ptrdiff_t FlatCache::oldest(size_t b, ptrdiff_t best) const {
     const ptrdiff_t base = static_cast<ptrdiff_t>(b) * ways_;
     for (int w = 0; w < ways_; ++w) {
@@ -66,7 +67,7 @@ ptrdiff_t FlatCache::oldest(size_t b, ptrdiff_t best) const {
         const FlatGroup& gb = group(best);
         const int a = static_cast<uint8_t>(clock_ - g.age[s & 3]);
         const int ab = static_cast<uint8_t>(clock_ - gb.age[best & 3]);
-        if (a > ab || (a == ab && g.blend_n[s & 3] < gb.blend_n[best & 3])) best = s;
+        if (a > ab || (a == ab && g.prior_n[s & 3] < gb.prior_n[best & 3])) best = s;
     }
     return best;
 }
@@ -108,13 +109,13 @@ void FlatCache::insert(uint64_t key, const WDL& nn, const uint16_t* moves,
     g.keys[s & 3] = key;
     g.gen[s & 3] = gen_;
     g.age[s & 3] = clock_;
-    g.blend_n[s & 3] = 0;
+    g.prior_n[s & 3] = 0;
 
     FlatEntry& e = entries_[s];
     e.nn_win = nn.win; e.nn_draw = nn.draw; e.nn_loss = nn.loss;
-    e.blend_n = 0;
     e.prior_n = 0;
-    e.top_moves[0] = 0;
+    std::fill(std::begin(e.top_moves), std::end(e.top_moves), uint16_t{0});
+    std::fill(std::begin(e.top_shares), std::end(e.top_shares), uint8_t{0});
     e.n_legal = static_cast<uint8_t>(n_legal);
     const int k = std::min(n_legal, FLAT_K);
     e.n_stored = static_cast<uint8_t>(k);
@@ -128,25 +129,6 @@ void FlatCache::insert(uint64_t key, const WDL& nn, const uint16_t* moves,
     if (++inserts_ % tick_every_ == 0) ++clock_;
 }
 
-BlendResult FlatCache::update_blend(uint64_t key, const WDL& search, uint32_t n,
-                                    float alpha) {
-    if (key == 0) return BlendResult::MISS;
-    const ptrdiff_t s = find_any(key);
-    if (s < 0) return BlendResult::MISS;
-    FlatGroup& g = group(s);
-    g.age[s & 3] = clock_;
-    const uint16_t n16 = static_cast<uint16_t>(std::min<uint32_t>(n, UINT16_MAX));
-    if (n16 <= g.blend_n[s & 3]) return BlendResult::SKIPPED;
-    FlatEntry& e = entries_[s];
-    const WDL cur = e.leaf_wdl();
-    e.blend_win  = cur.win  + alpha * (search.win  - cur.win);
-    e.blend_draw = cur.draw + alpha * (search.draw - cur.draw);
-    e.blend_loss = cur.loss + alpha * (search.loss - cur.loss);
-    e.blend_n = n16;
-    g.blend_n[s & 3] = n16;
-    return BlendResult::WRITTEN;
-}
-
 const FlatEntry* FlatCache::peek(uint64_t key) const {
     if (key == 0) return nullptr;
     const ptrdiff_t s = find_any(key);
@@ -158,17 +140,20 @@ BlendResult FlatCache::update_priors(uint64_t key, uint32_t n, const uint16_t* m
     if (key == 0) return BlendResult::MISS;
     const ptrdiff_t s = find_any(key);
     if (s < 0) return BlendResult::MISS;
-    group(s).age[s & 3] = clock_;
+    FlatGroup& g = group(s);
+    g.age[s & 3] = clock_;
     FlatEntry& e = entries_[s];
     const uint16_t n16 = static_cast<uint16_t>(std::min<uint32_t>(n, UINT16_MAX));
     if (n16 <= e.prior_n) return BlendResult::SKIPPED;
     e.prior_n = n16;
+    g.prior_n[s & 3] = n16;
     k = std::min(k, FLAT_TOP);
-    // floored, so the four never sum past 255
+    // floored, then clamped to [FLAT_SHARE_MIN, FLAT_SHARE_MAX]
     for (int j = 0; j < FLAT_TOP; ++j) {
         e.top_moves[j] = j < k ? moves[j] : 0;
-        e.top_shares[j] = j < k ? static_cast<uint8_t>(
-            std::clamp(shares[j], 0.0f, 1.0f) * 255.0f) : 0;
+        e.top_shares[j] = j < k ? static_cast<uint8_t>(std::clamp(
+            static_cast<int>(std::clamp(shares[j], 0.0f, 1.0f) * 255.0f),
+            FLAT_SHARE_MIN, FLAT_SHARE_MAX)) : 0;
     }
     return BlendResult::WRITTEN;
 }
