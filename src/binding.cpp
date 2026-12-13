@@ -60,10 +60,15 @@ static py::array_t<int16_t> history_tokens_py(const backend::Board& b, int K) {
     return out;
 }
 
-// one leaf-encoding row for b as np.uint8 (leaf_encoding_width(kind),)
-static py::array_t<uint8_t> leaf_row_py(const backend::Board& b, int kind) {
+// b encoded as one np.uint8 row, by encoding name ("xc0h", "xc0ha", "xc0-bpa")
+static py::array_t<uint8_t> encode_py(const backend::Board& b,
+                                      const std::string& encoding) {
+    int kind;
+    if (encoding == "xc0h") kind = backend::ENC_XC0H;
+    else if (encoding == "xc0ha") kind = backend::ENC_XC0HA;
+    else if (encoding == "xc0-bpa") kind = backend::ENC_XC0BPA;
+    else throw std::invalid_argument("encode: unknown encoding '" + encoding + "'");
     const size_t w = backend::leaf_encoding_width(kind);
-    if (w == 0) throw std::invalid_argument("leaf_row: unknown kind");
     py::array_t<uint8_t> out({ static_cast<py::ssize_t>(w) });
     backend::Board tmp = b;
     backend::encode_leaf_row(kind, tmp, out.mutable_data());
@@ -463,9 +468,10 @@ PYBIND11_MODULE(_core, m) {
                "Return a (64,) int16 NumPy array of token ids (STM-made-white canonical).\n"
                "This is the 1D token encoding alternative to stacked_planes and takes no arguments.")
 
-          .def("leaf_row", &leaf_row_py, py::arg("kind"),
-               "One leaf-encoding row as a uint8 array: LEAF_XC0H (history tokens),\n"
-               "LEAF_XC0HA (history tokens + attack counts) or LEAF_XC1.")
+          .def("encode", &encode_py, py::arg("encoding"),
+               "The board as one uint8 row: \"xc0h\" (history tokens), \"xc0ha\"\n"
+               "(history tokens + attack counts) or \"xc0-bpa\" (bit planes +\n"
+               "attack counts).")
           .def("attack_counts", &attack_counts_py,
                "(12, 64) uint8 attack counts, current-STM orientation: us P..K, them P..K.")
           .def("history_tokens", &history_tokens_py, py::arg("K") = 6,
@@ -682,7 +688,7 @@ PYBIND11_MODULE(_core, m) {
           
           .def("set_leaf_encoding", &MCTSTree::set_leaf_encoding, py::arg("kind"),
                "Row each new leaf's descent writes: LEAF_XC0H (default), LEAF_XC0HA,\n"
-               "LEAF_XC1 or LEAF_NONE. Only with no leaves pending or in flight.")
+               "LEAF_XC0BPA or LEAF_NONE. Only with no leaves pending or in flight.")
           .def_property_readonly("leaf_encoding", &MCTSTree::leaf_encoding)
           .def_property_readonly("leaf_row_width", &MCTSTree::leaf_row_width)
 
@@ -1248,10 +1254,10 @@ PYBIND11_MODULE(_core, m) {
 
           m.attr("LEAF_XC0H") = static_cast<int>(backend::ENC_XC0H);
           m.attr("LEAF_XC0HA") = static_cast<int>(backend::ENC_XC0HA);
-          m.attr("LEAF_XC1") = static_cast<int>(backend::ENC_XC1);
+          m.attr("LEAF_XC0BPA") = static_cast<int>(backend::ENC_XC0BPA);
           m.attr("LEAF_NONE") = static_cast<int>(backend::ENC_NONE);
           m.attr("XC0HA_WIDTH") = backend::XC0HA_WIDTH;
-          m.attr("XC1_WIDTH") = backend::XC1_WIDTH;
+          m.attr("XC0BPA_WIDTH") = backend::XC0BPA_WIDTH;
           m.attr("CTRL_FEATURE_VERSION") = std::string(CTRL_FEATURE_VERSION);
           m.attr("CTRL_CHECK_EVERY") = CTRL_CHECK_EVERY;
           m.attr("CTRL_RULES") = std::map<int, std::string>{

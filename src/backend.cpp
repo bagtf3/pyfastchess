@@ -1449,7 +1449,7 @@ void side_attack_counts(const chess::Board& bd, SlicedCount* ctr) {
     ctr[5].add(attacks::king(Square(k)).getBits());
 }
 
-constexpr chess::PieceType XC1_PT[6] = {
+constexpr chess::PieceType XC0BPA_PT[6] = {
     chess::PieceType::PAWN, chess::PieceType::KNIGHT, chess::PieceType::BISHOP,
     chess::PieceType::ROOK, chess::PieceType::QUEEN, chess::PieceType::KING
 };
@@ -1457,14 +1457,14 @@ constexpr chess::PieceType XC1_PT[6] = {
 // Frames f..HISTORY_K-1 of b's bit planes, unmaking b one move per frame and
 // pushing each move back once the older frames are written. Repetition flags
 // follow history_frames.
-void xc1_frames(Board& b, int f, int H, chess::Color us, bool flip, uint8_t* out,
+void xc0bpa_frames(Board& b, int f, int H, chess::Color us, bool flip, uint8_t* out,
                 uint8_t& rep, uint8_t& present) {
     const chess::Board& rb = b.raw_board();
     uint8_t* fr = out + static_cast<size_t>(f) * 96;
     for (int side = 0; side < 2; ++side) {
         const chess::Color col = side ? ~us : us;
         for (int p = 0; p < 6; ++p) {
-            uint64_t bb = rb.pieces(XC1_PT[p], col).getBits();
+            uint64_t bb = rb.pieces(XC0BPA_PT[p], col).getBits();
             if (flip) bb = bswap64(bb);
             std::memcpy(fr + (side * 6 + p) * 8, &bb, 8);
         }
@@ -1477,7 +1477,7 @@ void xc1_frames(Board& b, int f, int H, chess::Color us, bool flip, uint8_t* out
         std::memset(fr + 96, 0, static_cast<size_t>(HISTORY_K - f - 1) * 96);
         return;
     }
-    xc1_frames(b, f + 1, H, us, flip, out, rep, present);
+    xc0bpa_frames(b, f + 1, H, us, flip, out, rep, present);
     b.push_packed(m->move());
 }
 
@@ -1501,7 +1501,7 @@ void xc0h_attacks_inplace(Board& b, uint8_t* out) {
     attack_counts(b.raw_board(), out + HISTORY_WIDTH);
 }
 
-void xc1_inplace(Board& b, uint8_t* out) {
+void xc0bpa_inplace(Board& b, uint8_t* out) {
     const chess::Board& cur = b.raw_board();
     const chess::Color us = cur.sideToMove();
     const bool flip = us == chess::Color::BLACK;
@@ -1518,11 +1518,11 @@ void xc1_inplace(Board& b, uint8_t* out) {
     const uint8_t ep_idx = ep == chess::Square::NO_SQ
         ? 64 : static_cast<uint8_t>(flip ? ep.index() ^ 56 : ep.index());
 
-    attack_counts(cur, out + XC1_PLANES_WIDTH);
+    attack_counts(cur, out + XC0BPA_PLANES_WIDTH);
     uint8_t rep = 0, present = 0;
-    xc1_frames(b, 0, H, us, flip, out, rep, present);
+    xc0bpa_frames(b, 0, H, us, flip, out, rep, present);
 
-    uint8_t* meta = out + XC1_META;
+    uint8_t* meta = out + XC0BPA_META;
     meta[0] = static_cast<uint8_t>(std::min(H, 255));
     meta[1] = ep_idx;
     meta[2] = static_cast<uint8_t>(rep | (flip ? 1 << 6 : 0));
@@ -1599,11 +1599,11 @@ void history_tokens_inplace(Board& b, uint8_t* out) {
     meta[2] = static_cast<uint8_t>(H);
 }
 
-void xc1_ring(Board& b, uint8_t* out) {
+void xc0bpa_ring(Board& b, uint8_t* out) {
     constexpr int K = HISTORY_K;
     const int need = static_cast<int>(std::min<size_t>(K - 1, b.history_size()));
     if (b.ring_frames() < need) {
-        xc1_inplace(b, out);
+        xc0bpa_inplace(b, out);
         return;
     }
     const chess::Board& cur = b.raw_board();
@@ -1612,7 +1612,7 @@ void xc1_ring(Board& b, uint8_t* out) {
     const bool flip = !white;
     const int H = static_cast<int>(cur.halfMoveClock());
 
-    attack_counts(cur, out + XC1_PLANES_WIDTH);
+    attack_counts(cur, out + XC0BPA_PLANES_WIDTH);
     uint8_t rep = 0, present = 0;
     auto planes = [&](const uint64_t* pc, uint64_t usb, uint64_t themb, uint8_t* fr) {
         for (int p = 0; p < 6; ++p) {
@@ -1643,7 +1643,7 @@ void xc1_ring(Board& b, uint8_t* out) {
     cast |= cr.has(~us, CRSide::KING_SIDE)  ? 4 : 0;
     cast |= cr.has(~us, CRSide::QUEEN_SIDE) ? 8 : 0;
     const chess::Square ep = cur.enpassantSq();
-    uint8_t* meta = out + XC1_META;
+    uint8_t* meta = out + XC0BPA_META;
     meta[0] = static_cast<uint8_t>(std::min(H, 255));
     meta[1] = ep == chess::Square::NO_SQ
         ? 64 : static_cast<uint8_t>(flip ? ep.index() ^ 56 : ep.index());
@@ -1656,8 +1656,8 @@ size_t leaf_encoding_width(int kind) {
     switch (kind) {
         case ENC_XC0H:  return HISTORY_WIDTH;
         case ENC_XC0HA: return XC0HA_WIDTH;
-        case ENC_XC1:   return XC1_WIDTH;
-        case ENC_XC1_RING:  return XC1_WIDTH;
+        case ENC_XC0BPA:   return XC0BPA_WIDTH;
+        case ENC_XC0BPA_RING:  return XC0BPA_WIDTH;
         default:        return 0;
     }
 }
@@ -1666,8 +1666,8 @@ void encode_leaf_row(int kind, Board& b, uint8_t* out) {
     switch (kind) {
         case ENC_XC0H:  history_tokens_inplace(b, out); break;
         case ENC_XC0HA: xc0h_attacks_inplace(b, out); break;
-        case ENC_XC1:   xc1_inplace(b, out); break;
-        case ENC_XC1_RING:  xc1_ring(b, out); break;
+        case ENC_XC0BPA:   xc0bpa_inplace(b, out); break;
+        case ENC_XC0BPA_RING:  xc0bpa_ring(b, out); break;
         default: break;
     }
 }

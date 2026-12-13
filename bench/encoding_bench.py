@@ -10,7 +10,7 @@ advances along its game line; a finished line takes the next one. Fake NN
 time is excluded. Timed until the encoded batch is a numpy array in Python.
 
 Encodings: xc0h (get_all_history_tokens), lc0 (get_all_lc0_features, trees
-write no descent rows), xc0h_atk and xc1 (get_all_leaf_rows)."""
+write no descent rows), xc0h_atk and xc0bpa (get_all_leaf_rows)."""
 import sys
 import time
 from collections import deque
@@ -77,7 +77,7 @@ def run(lines, name, params, rep):
     pfc.mate_tt_clear()
     forest = pfc.MCTSForest()
     enc = {"xc0h": pfc.LEAF_XC0H, "lc0": pfc.LEAF_NONE,
-           "xc0h_atk": pfc.LEAF_XC0HA, "xc1": pfc.LEAF_XC1}[name]
+           "xc0h_atk": pfc.LEAF_XC0HA, "xc0bpa": pfc.LEAF_XC0BPA}[name]
     gather = {"xc0h": forest.get_all_history_tokens,
               "lc0": forest.get_all_lc0_features}.get(name, forest.get_all_leaf_rows)
 
@@ -149,7 +149,7 @@ def main():
           f"macro={MACRO}")
     print("rep encoding wall_s collect_us_per_leaf gather_us_per_leaf "
           "collect_plus_gather_us_per_leaf leaves bytes_per_leaf row dtype gathers")
-    names = ["xc0h", "lc0", "xc0h_atk", "xc1"]
+    names = ["xc0h", "lc0", "xc0h_atk", "xc0bpa"]
     for rep in range(reps):
         for j in range(len(names)):
             name = names[(j + rep) % len(names)]

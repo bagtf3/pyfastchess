@@ -69,7 +69,7 @@ void attack_counts(const chess::Board& b, uint8_t* out);
 constexpr size_t XC0HA_WIDTH = HISTORY_WIDTH + ATTACK_WIDTH;
 void xc0h_attacks_inplace(Board& b, uint8_t* out);
 
-// xc1: bit-plane history plus attack counts, all u8.
+// xc0-bpa: bit-plane history plus attack counts, all u8.
 //   [0, 576)       HISTORY_K frames x 12 bitboards (us P..K, them P..K), current-STM
 //                  orientation, 8 bytes each, byte r = rank r, bit f = file f.
 //                  A missing frame is all zero.
@@ -79,18 +79,18 @@ void xc0h_attacks_inplace(Board& b, uint8_t* out);
 //   [1346]         bits 0..5 repetition flag per frame, bit 6 side to move (1 = black)
 //   [1347]         castling: us_OO | us_OOO<<1 | them_OO<<2 | them_OOO<<3
 //   [1348]         bits 0..4: history frames 1..5 present
-constexpr size_t XC1_PLANES_WIDTH = static_cast<size_t>(HISTORY_K) * 12 * 8;
-constexpr size_t XC1_META = XC1_PLANES_WIDTH + ATTACK_WIDTH;
-constexpr size_t XC1_WIDTH = XC1_META + 5;
-void xc1_inplace(Board& b, uint8_t* out);
+constexpr size_t XC0BPA_PLANES_WIDTH = static_cast<size_t>(HISTORY_K) * 12 * 8;
+constexpr size_t XC0BPA_META = XC0BPA_PLANES_WIDTH + ATTACK_WIDTH;
+constexpr size_t XC0BPA_WIDTH = XC0BPA_META + 5;
+void xc0bpa_inplace(Board& b, uint8_t* out);
 
 // Leaf row encoders the tree can write during a descent.
-enum LeafEncoding : int { ENC_XC0H = 0, ENC_XC0HA = 1, ENC_XC1 = 2, ENC_NONE = 3,
-                         ENC_XC1_RING = 4 };
+enum LeafEncoding : int { ENC_XC0H = 0, ENC_XC0HA = 1, ENC_XC0BPA = 2, ENC_NONE = 3,
+                         ENC_XC0BPA_RING = 4 };
 
-// xc1_inplace output, history frames read from b's ring and stored states;
-// when the ring holds fewer frames than the history, from xc1_inplace.
-void xc1_ring(Board& b, uint8_t* out);
+// xc0bpa_inplace output, history frames read from b's ring and stored states;
+// when the ring holds fewer frames than the history, from xc0bpa_inplace.
+void xc0bpa_ring(Board& b, uint8_t* out);
 size_t leaf_encoding_width(int kind);
 // Writes kind's row for b to out; b ends as it started.
 void encode_leaf_row(int kind, Board& b, uint8_t* out);

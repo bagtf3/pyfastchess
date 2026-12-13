@@ -84,9 +84,9 @@ static double secs(Clock::time_point a, Clock::time_point b) {
 static uint64_t sink = 0;
 constexpr size_t LC0_WIDTH = 112 * 64;
 
-enum Kind { K_XC0H, K_LC0, K_XC0HA, K_XC1, K_NONE, K_XC1_RING };
-static const char* KIND_NAMES[] = {"xc0h", "lc0", "xc0h_atk", "xc1", "none", "xc1_ring"};
-static bool is_ring(Kind k) { return k == K_XC0H || k == K_XC1_RING; }
+enum Kind { K_XC0H, K_LC0, K_XC0HA, K_XC0BPA, K_NONE, K_XC0BPA_RING };
+static const char* KIND_NAMES[] = {"xc0h", "lc0", "xc0h_atk", "xc0bpa", "none", "xc0bpa_ring"};
+static bool is_ring(Kind k) { return k == K_XC0H || k == K_XC0BPA_RING; }
 // treecheck: each ring row against the unmake encoder on the same leaf
 static bool g_check = false;
 static long long g_checked = 0, g_mismatch = 0;
@@ -96,8 +96,8 @@ static size_t row_bytes(Kind k) {
         case K_XC0H:  return backend::HISTORY_WIDTH * sizeof(int16_t);
         case K_LC0:   return LC0_WIDTH;
         case K_XC0HA: return backend::XC0HA_WIDTH;
-        case K_XC1:   return backend::XC1_WIDTH;
-        case K_XC1_RING:  return backend::XC1_WIDTH;
+        case K_XC0BPA:   return backend::XC0BPA_WIDTH;
+        case K_XC0BPA_RING:  return backend::XC0BPA_WIDTH;
         default:      return 0;
     }
 }
@@ -106,8 +106,8 @@ static int tree_encoding(Kind k) {
     switch (k) {
         case K_XC0H:  return backend::ENC_XC0H;
         case K_XC0HA: return backend::ENC_XC0HA;
-        case K_XC1:   return backend::ENC_XC1;
-        case K_XC1_RING:  return backend::ENC_XC1_RING;
+        case K_XC0BPA:   return backend::ENC_XC0BPA;
+        case K_XC0BPA_RING:  return backend::ENC_XC0BPA_RING;
         default:      return backend::ENC_NONE;
     }
 }
@@ -129,24 +129,24 @@ static std::vector<backend::Board> build_positions(const std::vector<Game>& game
 static int run_iso(const std::vector<Game>& games, int reps) {
     std::vector<backend::Board> pos = build_positions(games);
     std::printf("positions=%zu\n", pos.size());
-    std::vector<uint8_t> buf(std::max(backend::XC1_WIDTH, backend::XC0HA_WIDTH));
-    const char* names[] = {"xc0h", "lc0", "xc0h_atk", "xc1", "attacks_only",
-                           "xc0h_unmake", "xc1_ring"};
+    std::vector<uint8_t> buf(std::max(backend::XC0BPA_WIDTH, backend::XC0HA_WIDTH));
+    const char* names[] = {"xc0h", "lc0", "xc0h_atk", "xc0bpa", "attacks_only",
+                           "xc0h_unmake", "xc0bpa_ring"};
     const size_t bytes[] = {backend::HISTORY_WIDTH, LC0_WIDTH, backend::XC0HA_WIDTH,
-                            backend::XC1_WIDTH, backend::ATTACK_WIDTH,
-                            backend::HISTORY_WIDTH, backend::XC1_WIDTH};
+                            backend::XC0BPA_WIDTH, backend::ATTACK_WIDTH,
+                            backend::HISTORY_WIDTH, backend::XC0BPA_WIDTH};
     {
-        std::vector<uint8_t> a(backend::XC1_WIDTH), r(backend::XC1_WIDTH);
+        std::vector<uint8_t> a(backend::XC0BPA_WIDTH), r(backend::XC0BPA_WIDTH);
         long long bad0 = 0, bad1 = 0;
         for (backend::Board& b : pos) {
             backend::history_tokens_unmake(b, a.data());
             backend::history_tokens_inplace(b, r.data());
             bad0 += std::memcmp(a.data(), r.data(), backend::HISTORY_WIDTH) != 0;
-            backend::xc1_inplace(b, a.data());
-            backend::xc1_ring(b, r.data());
-            bad1 += std::memcmp(a.data(), r.data(), backend::XC1_WIDTH) != 0;
+            backend::xc0bpa_inplace(b, a.data());
+            backend::xc0bpa_ring(b, r.data());
+            bad1 += std::memcmp(a.data(), r.data(), backend::XC0BPA_WIDTH) != 0;
         }
-        std::printf("identity: xc0h mismatches=%lld xc1_ring mismatches=%lld of %zu\n",
+        std::printf("identity: xc0h mismatches=%lld xc0bpa_ring mismatches=%lld of %zu\n",
                     bad0, bad1, pos.size());
     }
     std::printf("rep encoder ns_per_pos bytes_per_pos\n");
@@ -159,10 +159,10 @@ static int run_iso(const std::vector<Game>& games, int reps) {
                     case 1: { auto v = backend::board_to_lc0_features(b);
                               sink += v[v.size() / 2]; break; }
                     case 2: backend::xc0h_attacks_inplace(b, buf.data()); break;
-                    case 3: backend::xc1_inplace(b, buf.data()); break;
+                    case 3: backend::xc0bpa_inplace(b, buf.data()); break;
                     case 4: backend::attack_counts(b.raw_board(), buf.data()); break;
                     case 5: backend::history_tokens_unmake(b, buf.data()); break;
-                    case 6: backend::xc1_ring(b, buf.data()); break;
+                    case 6: backend::xc0bpa_ring(b, buf.data()); break;
                 }
                 sink += buf[sink % buf.size()];
             }
@@ -222,7 +222,7 @@ static void run_search(MCTSTree& t, Kind kind, uint64_t salt, Timers& tm,
                         std::copy(tok.begin(), tok.end(), d16);
                     });
                 }
-            } else if (kind == K_XC0HA || kind == K_XC1 || kind == K_XC1_RING) {
+            } else if (kind == K_XC0HA || kind == K_XC0BPA || kind == K_XC0BPA_RING) {
                 if (const uint8_t* row = t.popped_row(i); row && n->zobrist) {
                     std::memcpy(dst, row, w);
                     ++tm.stored;
@@ -255,7 +255,7 @@ static void run_search(MCTSTree& t, Kind kind, uint64_t salt, Timers& tm,
                 t.with_board(ns[i], [&](const backend::Board& b) {
                     backend::Board tmp = b;
                     if (kind == K_XC0H) backend::history_tokens_unmake(tmp, ref.data());
-                    else backend::xc1_inplace(tmp, ref.data());
+                    else backend::xc0bpa_inplace(tmp, ref.data());
                 });
                 ++g_checked;
                 g_mismatch += std::memcmp(ref.data(), row, w) != 0;
@@ -339,8 +339,8 @@ static int run_tree(const std::vector<Game>& all, int reps, int sims, size_t max
     std::printf("rep encoding wall_s collect_us_per_descent gather_us_per_leaf "
                 "collect_plus_gather_us_per_leaf leaves descents rows_stored rows_replayed "
                 "bytes_per_leaf batch_MB_total\n");
-    const Kind order[] = {K_NONE, K_XC0H, K_LC0, K_XC0HA, K_XC1, K_XC1_RING};
-    const Kind check_order[] = {K_XC0H, K_XC1_RING};
+    const Kind order[] = {K_NONE, K_XC0H, K_LC0, K_XC0HA, K_XC0BPA, K_XC0BPA_RING};
+    const Kind check_order[] = {K_XC0H, K_XC0BPA_RING};
     const int nk = g_check ? 2 : 6;
     for (int rep = 0; rep < reps; ++rep) {
         for (int r = 0; r < nk; ++r) {
