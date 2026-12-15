@@ -530,11 +530,11 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("win",            &ChildDetail::win)
           .def_readonly("draw",           &ChildDetail::draw)
           .def_readonly("loss",           &ChildDetail::loss)
+          .def_readonly("mch",            &ChildDetail::mch)
+          .def_readonly("nn_mch",         &ChildDetail::nn_mch)
           .def_readonly("visit_share",    &ChildDetail::visit_share)
           .def_readonly("last_visit",     &ChildDetail::last_visit)
           .def_readonly("boosted_N",      &ChildDetail::boosted_N)
-          .def_readonly("Qmm",            &ChildDetail::Qmm)
-          .def_readonly("forced_N",       &ChildDetail::forced_N)
           .def_readonly("n_done",         &ChildDetail::n_done)
           .def_readonly("Q_eff",          &ChildDetail::Q_eff)
           .def_readonly("lo",             &ChildDetail::lo)
@@ -546,7 +546,7 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("visits", &PVItem::visits)
           .def_readonly("P", &PVItem::P)
           .def_readonly("Q", &PVItem::Q)
-          .def_readonly("Qmm", &PVItem::Qmm);
+          .def_readonly("mch", &PVItem::mch);
 
      
      py::class_<MCTSNode>(m, "MCTSNode")
@@ -568,7 +568,9 @@ PYBIND11_MODULE(_core, m) {
           // completed backups: the divisor for p_win / p_draw / p_loss and W
           .def_property_readonly("n_done", [](const MCTSNode& n){ return n.s->n_done(); })
           .def_property_readonly("W",      [](const MCTSNode& n){ return n.s->W(); })
+          .def_property_readonly("M",      [](const MCTSNode& n){ return n.s->M_sum; })
           .def_property_readonly("Q",      [](const MCTSNode& n){ return n.s->Q(); })
+          .def_property_readonly("mch",    [](const MCTSNode& n){ return n.s->mch_mean(); })
           .def_property_readonly("uci",    [](const MCTSNode& n){ return n.uci_str(); })
           .def_property_readonly("is_expanded", [](const MCTSNode& n){ return n.is_expanded; })
           .def_property_readonly("is_terminal",   [](const MCTSNode& n){ return n.is_terminal; })
@@ -581,16 +583,25 @@ PYBIND11_MODULE(_core, m) {
                                    : std::string();
           })
           .def_property_readonly("value", [](const MCTSNode& n){
-               return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
+               const WDL w = n.nn_wdl();
+               return py::make_tuple(w.win, w.draw, w.loss);
           })
           .def_property_readonly("nn_wdl_white", [](const MCTSNode& n){
-               return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
+               const WDL w = n.nn_wdl();
+               return py::make_tuple(w.win, w.draw, w.loss);
           }, "Raw NN leaf WDL (win,draw,loss), white-POV.")
           .def_property_readonly("nn_wdl_stm", [](const MCTSNode& n){
-               if (n.get_stm_pov() < 0.0f)
-                   return py::make_tuple(n.value.loss, n.value.draw, n.value.win);
-               return py::make_tuple(n.value.win, n.value.draw, n.value.loss);
+               const WDL w = n.nn_wdl();
+               if (!n.stm_white)
+                   return py::make_tuple(w.loss, w.draw, w.win);
+               return py::make_tuple(w.win, w.draw, w.loss);
           }, "Raw NN leaf WDL (win,draw,loss), STM-POV (win/loss swapped for black).")
+          .def_property_readonly("nn_mch", [](const MCTSNode& n){
+               return n.nn_mch_val();
+          }, "Raw NN leaf MCH in [-1, 1], white-POV.")
+          .def_property_readonly("nn_mch_stm", [](const MCTSNode& n){
+               return n.get_stm_pov() * n.nn_mch_val();
+          }, "Raw NN leaf MCH in [-1, 1], STM-POV.")
           .def_property_readonly("zobrist", [](const MCTSNode& n){ return n.zobrist; })
           .def_property_readonly("legal_moves", [](const MCTSNode& n){
                std::vector<std::string> moves;
@@ -743,7 +754,7 @@ PYBIND11_MODULE(_core, m) {
           .def("apply_result",
                [](MCTSTree& t, MCTSNode* node,
                     const std::vector<std::pair<std::string, float>>& move_priors,
-                    py::tuple wdl_tuple, bool cache = true) {
+                    py::tuple wdl_tuple, bool cache = true, float mch_white_pov = 0.0f) {
                     if (wdl_tuple.size() != 3)
                         throw std::runtime_error("apply_result: wdl must be a 3-tuple (win, draw, loss)");
                     WDL wdl;
@@ -755,14 +766,16 @@ PYBIND11_MODULE(_core, m) {
                     const backend::Board nb = t.board_at(node);
                     for (const auto& p : move_priors)
                         entries.push_back({nb.packed_from_uci(p.first), f16(p.second)});
-                    t.apply_result(node, entries, wdl, cache);
+                    t.apply_result(node, entries, wdl, cache, mch_white_pov);
                },
-               py::arg("node"), py::arg("move_priors"), py::arg("wdl_white_pov"), py::arg("cache") = true)
+               py::arg("node"), py::arg("move_priors"), py::arg("wdl_white_pov"),
+               py::arg("cache") = true, py::arg("mch_white_pov") = 0.0f)
 
           .def("emulate_nn_result", [](const MCTSTree& t) {
                auto res = t.emulate_nn_result();
                py::dict out;
                out["value"] = res.value;
+               out["mch"] = res.mch;
                out["wdl"] = py::make_tuple(res.wdl.win, res.wdl.draw, res.wdl.loss);
                py::list priors;
                for (const auto& p : res.raw_priors)
@@ -832,23 +845,19 @@ PYBIND11_MODULE(_core, m) {
           .def("reset_early_stop", &MCTSTree::reset_early_stop)
           .def_property_readonly("es_tripped", &MCTSTree::es_tripped)
           .def_property_readonly("es_stop_reason", &MCTSTree::es_stop_reason)
-          .def("active_vscale", &MCTSTree::active_vscale,
-               "The vscale selection uses now: vscale, or 1 while vscale_gate_q is "
-               "set and the root's raw |Q| is not above it.")
           .def("select_values", [](const MCTSTree& t) {
                const MCTSNode* r = t.root();
                py::dict d;
                if (!r) return d;
-               const float vs = t.active_vscale();
                const float k = t.contempt_k();
-               d["root"] = r->select_q(vs, k);
+               d["root"] = r->select_q(k);
                for (const auto& ce : r->ordered_children)
                     if (ce.body && ce.s.n_done() > 0)
                          d[py::str(backend::Board::uci_from_packed(ce.packed_move))] =
-                              ce.s.select_q(vs, k);
+                              ce.s.select_q(k);
                return d;
-          }, "PUCT's value term (white-POV, vscale and contempt applied) for the root "
-             "and each root child with a completed backup. Read-only; for checks.")
+          }, "PUCT's value term (white-POV: Q + MCH with contempt applied, max +/-2.0) "
+             "for the root and each root child with a completed backup. Read-only; for checks.")
           .def("get_scout_stats", [](const MCTSTree& t) {
                const auto& s = t.scout_stats();
                py::dict d;
@@ -975,7 +984,7 @@ PYBIND11_MODULE(_core, m) {
           .def("__len__", &MCTSForest::size);
 
           m.def("raw_cache_bulk_insert", [](py::iterable batch) {
-               std::vector<std::tuple<uint64_t, WDL, std::vector<float>>> vec;
+               std::vector<std::tuple<uint64_t, WDL, std::vector<float>, float>> vec;
                // Try to reserve if length is available
                try {
                     py::ssize_t n = py::len(batch);
@@ -994,8 +1003,8 @@ PYBIND11_MODULE(_core, m) {
 
                for (py::handle item_handle : batch) {
                     py::tuple t = py::reinterpret_borrow<py::tuple>(item_handle);
-                    if (t.size() != 3) throw std::runtime_error(
-                              "raw_cache_bulk_insert: each item must be (key, (win,draw,loss), policy_vector)");
+                    if (t.size() != 3 && t.size() != 4) throw std::runtime_error(
+                              "raw_cache_bulk_insert: each item must be (key, (win,draw,loss), policy[, mch])");
                     uint64_t key = t[0].cast<uint64_t>();
                     py::tuple wdl_t = py::reinterpret_borrow<py::tuple>(t[1]);
                     if (wdl_t.size() != 3) throw std::runtime_error(
@@ -1007,20 +1016,23 @@ PYBIND11_MODULE(_core, m) {
                     std::vector<float> policy = to_vec(t[2]);
                     if (policy.size() != 1858) throw std::runtime_error(
                               "raw_cache_bulk_insert: policy_vector must have length 1858");
-                    vec.emplace_back(key, wdl, std::move(policy));
+                    float mch = (t.size() == 4) ? t[3].cast<float>() : 0.0f;
+                    vec.emplace_back(key, wdl, std::move(policy), mch);
                }
 
                raw_policy_cache().bulk_insert(std::move(vec));
                });
           
           // Fast batch insert from numpy arrays — zero Python loop.
-          // keys:   (B,)    uint64
-          // wdl:    (B, 3)  float32, STM-POV softmax probs [win, draw, loss]
+          // keys:   (B,)      uint64
+          // wdl:    (B, 3)    float32, STM-POV softmax probs [win, draw, loss]
           // policy: (B, 1858) float32, raw policy logits (1858 sometimes-legal domain)
+          // mch:    optional (B,) float32, STM-POV mate closeness in [-1, 1] (default 0)
           m.def("raw_cache_bulk_insert_np", [](
                py::array_t<uint64_t, py::array::c_style | py::array::forcecast> keys,
                py::array_t<float,    py::array::c_style | py::array::forcecast> wdl_batch,
-               py::array_t<float,    py::array::c_style | py::array::forcecast> policy_batch
+               py::array_t<float,    py::array::c_style | py::array::forcecast> policy_batch,
+               py::object mch_obj
           ) {
                auto k = keys.unchecked<1>();
                auto w = wdl_batch.unchecked<2>();
@@ -1034,17 +1046,29 @@ PYBIND11_MODULE(_core, m) {
                if (p.shape(1) != 1858)
                     throw std::runtime_error("raw_cache_bulk_insert_np: policy must be shape (B, 1858)");
 
-               std::vector<std::tuple<uint64_t, WDL, std::vector<float>>> vec;
+               py::array_t<float, py::array::c_style | py::array::forcecast> mch_arr;
+               const float* mch_ptr = nullptr;
+               if (!mch_obj.is_none()) {
+                    mch_arr = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(mch_obj);
+                    if (!mch_arr || mch_arr.ndim() != 1 || static_cast<size_t>(mch_arr.shape(0)) != B)
+                         throw std::runtime_error("raw_cache_bulk_insert_np: mch must be 1D float32 shape (B,)");
+                    mch_ptr = mch_arr.data();
+               }
+
+               std::vector<std::tuple<uint64_t, WDL, std::vector<float>, float>> vec;
                vec.reserve(B);
 
                for (size_t i = 0; i < B; ++i) {
                     WDL wdl{ w(i, 0), w(i, 1), w(i, 2) };
                     const float* pol = &p(i, 0);
-                    vec.emplace_back(k[i], wdl, std::vector<float>(pol, pol + 1858));
+                    const float mch = mch_ptr ? mch_ptr[i] : 0.0f;
+                    vec.emplace_back(k[i], wdl, std::vector<float>(pol, pol + 1858), mch);
                }
 
                raw_policy_cache().bulk_insert(std::move(vec));
-          }, "Fast batch insert: keys (B,) uint64, wdl (B,3) float32 STM-POV, policy (B,1858) float32 logits (1858 domain).");
+          }, py::arg("keys"), py::arg("wdl"), py::arg("policy"), py::arg("mch") = py::none(),
+             "Fast batch insert: keys (B,) uint64, wdl (B,3) float32 STM-POV, "
+             "policy (B,1858) float32 logits, optional mch (B,) float32 STM-POV.");
 
           m.def("raw_cache_clear", []() {raw_policy_cache().clear();}, "Clear raw policy cache.");
           m.def("raw_cache_lookup", [](uint64_t key) -> py::object {
@@ -1083,48 +1107,53 @@ PYBIND11_MODULE(_core, m) {
                .def(py::init<size_t, int, bool>(), py::arg("capacity"),
                     py::arg("ways") = 8, py::arg("two_choice") = true)
                .def("insert", [](FlatCache& c, uint64_t key, py::tuple wdl,
-                                 const std::vector<uint16_t>& moves,
-                                 const std::vector<float>& raw_priors) {
-                    if (moves.size() != raw_priors.size() || moves.size() > 255)
-                         throw std::invalid_argument("insert: moves / raw_priors mismatch");
+                                 const std::vector<uint8_t>& slot_idxs,
+                                 const std::vector<float>& raw_priors,
+                                 float mch, uint16_t move_sig) {
+                    if (slot_idxs.size() != raw_priors.size() || slot_idxs.size() > 255)
+                         throw std::invalid_argument("insert: slot_idxs / raw_priors mismatch");
                     c.insert(key, WDL{wdl[0].cast<float>(), wdl[1].cast<float>(),
                                       wdl[2].cast<float>()},
-                             moves.data(), raw_priors.data(), static_cast<int>(moves.size()));
-               }, py::arg("key"), py::arg("wdl"), py::arg("moves"), py::arg("raw_priors"))
+                             mch, move_sig,
+                             slot_idxs.data(), raw_priors.data(), static_cast<int>(slot_idxs.size()));
+               }, py::arg("key"), py::arg("wdl"), py::arg("slot_idxs"), py::arg("raw_priors"),
+                  py::arg("mch") = 0.0f, py::arg("move_sig") = uint16_t{0})
                .def("lookup", [](FlatCache& c, uint64_t key) -> py::object {
                     const FlatEntry* e = c.lookup(key);
                     if (!e) return py::none();
                     const WDL w = e->nn_wdl();
                     py::list slots;
                     for (int j = 0; j < e->n_stored; ++j)
-                         slots.append(py::make_tuple(e->slots[j].packed_move,
-                                                     float(e->slots[j].raw_prior)));
+                         slots.append(py::make_tuple(int(e->slot_idx[j]),
+                                                     float(e->slot_prior[j])));
                     py::dict d;
                     d["nn_wdl"] = py::make_tuple(w.win, w.draw, w.loss);
-                    d["n_legal"] = e->n_legal;
-                    d["tail_mass"] = float(e->tail_mass);
+                    d["nn_mch"] = e->nn_mch_val();
+                    d["move_sig"] = int(e->move_sig);
+                    d["n_legal"] = int(e->n_legal);
+                    d["tail_mass"] = e->tail_mass();
                     d["slots"] = slots;
-                    d["prior_n"] = e->prior_n;
+                    d["prior_n"] = int(e->prior_n);
                     py::list top;
-                    for (int j = 0; j < FLAT_TOP && e->top_moves[j]; ++j)
-                         top.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
+                    for (int j = 0; j < FLAT_TOP && e->top_idx[j] != FLAT_EMPTY_IDX; ++j)
+                         top.append(py::make_tuple(int(e->top_idx[j]), int(e->top_shares[j])));
                     d["top"] = top;
                     py::list raw;
                     for (int j = 0; j < FLAT_TOP; ++j)
-                         raw.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
+                         raw.append(py::make_tuple(int(e->top_idx[j]), int(e->top_shares[j])));
                     d["top_raw"] = raw;
                     return d;
                }, py::arg("key"))
                .def("update_priors", [](FlatCache& c, uint64_t key, uint32_t n,
-                                        const std::vector<uint16_t>& moves,
+                                        const std::vector<uint8_t>& move_idxs,
                                         const std::vector<float>& shares) {
-                    if (moves.size() != shares.size())
-                         throw std::invalid_argument("update_priors: moves / shares mismatch");
+                    if (move_idxs.size() != shares.size())
+                         throw std::invalid_argument("update_priors: move_idxs / shares mismatch");
                     const BlendResult r = c.update_priors(
-                         key, n, moves.data(), shares.data(), static_cast<int>(moves.size()));
+                         key, n, move_idxs.data(), shares.data(), static_cast<int>(move_idxs.size()));
                     return r == BlendResult::WRITTEN ? "written"
                          : r == BlendResult::SKIPPED ? "skipped" : "miss";
-               }, py::arg("key"), py::arg("n"), py::arg("moves"), py::arg("shares"))
+               }, py::arg("key"), py::arg("n"), py::arg("move_idxs"), py::arg("shares"))
                .def("clear", &FlatCache::clear)
                .def_property_readonly("capacity", &FlatCache::capacity)
                .def_property_readonly("size", &FlatCache::size)
@@ -1133,10 +1162,10 @@ PYBIND11_MODULE(_core, m) {
                const FlatEntry* e = priors_cache().peek(key);
                if (!e) return py::none();
                py::list top;
-               for (int j = 0; j < FLAT_TOP && e->top_moves[j]; ++j)
-                    top.append(py::make_tuple(e->top_moves[j], e->top_shares[j]));
-               return py::make_tuple(e->prior_n, top);
-          }, "Priors cache override by key: (prior_n, [(packed_move, share/255)]), "
+               for (int j = 0; j < FLAT_TOP && e->top_idx[j] != FLAT_EMPTY_IDX; ++j)
+                    top.append(py::make_tuple(int(e->top_idx[j]), int(e->top_shares[j])));
+               return py::make_tuple(int(e->prior_n), top);
+          }, "Priors cache override by key: (prior_n, [(move_idx, share/255)]), "
              "the list empty when no override is set. None on a miss.");
           m.def("priors_cache_set_override", [](const std::string& fen, uint64_t key,
                                                 uint32_t n,
@@ -1145,13 +1174,34 @@ PYBIND11_MODULE(_core, m) {
                if (ucis.size() != shares.size())
                     throw std::invalid_argument("moves / shares mismatch");
                backend::Board b(fen);
-               std::vector<uint16_t> moves;
-               for (const auto& u : ucis) moves.push_back(b.packed_from_uci(u));
-               return priors_cache().update_priors(key, n, moves.data(), shares.data(),
-                                                   static_cast<int>(moves.size()))
+               chess::Movelist ml;
+               chess::movegen::legalmoves(ml, b.raw_board());
+               std::vector<uint8_t> idxs;
+               idxs.reserve(ucis.size());
+               for (const auto& u : ucis) {
+                    const uint16_t pm = b.packed_from_uci(u);
+                    int found = -1;
+                    for (int i = 0; i < static_cast<int>(ml.size()); ++i) {
+                         if (ml[i].move() == pm) { found = i; break; }
+                    }
+                    if (found < 0)
+                         throw std::invalid_argument("priors_cache_set_override: illegal move " + u);
+                    idxs.push_back(static_cast<uint8_t>(found));
+               }
+               return priors_cache().update_priors(key, n, idxs.data(), shares.data(),
+                                                   static_cast<int>(idxs.size()))
                       == BlendResult::WRITTEN;
           }, "Tests: write a top-moves override (UCI moves of the position at fen) into "
              "the priors cache entry for key.");
+
+          // Struct layout & cache constants (for tests / diagnostics)
+          m.attr("FLAT_K")             = FLAT_K;
+          m.attr("FLAT_TOP")           = FLAT_TOP;
+          m.attr("FLAT_EMPTY_IDX")     = int(FLAT_EMPTY_IDX);
+          m.attr("SIZEOF_MCTS_NODE")   = sizeof(MCTSNode);
+          m.attr("SIZEOF_FLAT_ENTRY")  = sizeof(FlatEntry);
+          m.attr("SIZEOF_CHILD_ENTRY") = sizeof(MCTSNode::ChildEntry);
+          m.attr("SIZEOF_NODE_STATS")  = sizeof(NodeStats);
 
           m.def("mate_tt_stats", []() {
                MateTTStats s = mate_tt_stats();

@@ -23,7 +23,7 @@ void RawPolicyCache::evict_if_needed() {
 }
 
 void RawPolicyCache::bulk_insert(
-    std::vector<std::tuple<uint64_t, WDL, std::vector<float>>>&& batch) {
+    std::vector<std::tuple<uint64_t, WDL, std::vector<float>, float>>&& batch) {
     if (batch.size()) {
         map_.reserve(std::min<size_t>(map_.size() + batch.size(), capacity_ * 2));
     }
@@ -31,6 +31,7 @@ void RawPolicyCache::bulk_insert(
         uint64_t key    = std::get<0>(t);
         WDL wdl         = std::get<1>(t);
         std::vector<float> pol = std::move(std::get<2>(t));
+        float mch       = std::get<3>(t);
 
         auto it = map_.find(key);
         if (it != map_.end()) {
@@ -40,9 +41,10 @@ void RawPolicyCache::bulk_insert(
             it->second.p_policy = std::move(pol);
             it->second.has_policy = true;
             it->second.wdl = wdl;
+            it->second.mch = mch;
             it->second.has_wdl = true;
         } else {
-            RawEntry re(wdl, std::move(pol));
+            RawEntry re(wdl, std::move(pol), mch);
             map_.emplace(key, std::move(re));
             order_.push_back(key);
         }

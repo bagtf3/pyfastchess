@@ -171,7 +171,7 @@ def test_search_integration():
     """Scout + sticky bounds over real positions: proven leaves never reach
     the network, root proofs land in the MateTT and verify."""
     params = dict(c_puct=2.0, sims_max=200, dirichlet_eps=0.0,
-                  sticky_bounds=True, scout_gate=0.0,
+                  sticky_bounds=True, scout_mch_gate=0.0,
                   scout_nodes=5000, scout_plies=5)
     sent_proven = []
 
@@ -238,7 +238,7 @@ def test_scouted_leaf_is_exact(sticky):
     proves the root. The bounds move up either way; only with sticky_bounds
     does the child back up exactly."""
     params = dict(c_puct=2.0, sims_max=400, dirichlet_eps=0.0,
-                  sticky_bounds=sticky, scout_gate=0.0,
+                  sticky_bounds=sticky, scout_mch_gate=0.0,
                   scout_plies=2)
     tree = run_search(KC6.format(0), params)
     root = tree.root()

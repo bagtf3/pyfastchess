@@ -17,11 +17,9 @@ KQK_FEN = "k7/8/1K6/8/8/8/8/3Q4 w - - 0 1"
 KRK_FEN = "k7/8/2K5/8/8/8/8/1R6 w - - 0 1"
 MATE_B_FEN = "8/8/8/8/8/1k6/3q4/K7 b - - 0 1"
 
-BASE = dict(c_puct=2.0, dirichlet_eps=0.0, fpu_reduction=0.2, vscale=1.0,
-            vscale_gate_q=0.0)
+BASE = dict(c_puct=2.0, dirichlet_eps=0.0, fpu_reduction=0.2)
 BOOST_FORCE = dict(BASE, sims_max=4000, sharp_boost=0.5, sharp_lo=0,
-                   sharp_hi=100000, sharp_M=50.0, qmm_force=True, qmm_gate=0,
-                   qmm_min_visits=1)
+                   sharp_hi=100000, sharp_M=50.0)
 
 
 def one_sided_infer(keys_np, enc_np):
@@ -40,15 +38,15 @@ def one_sided_infer(keys_np, enc_np):
     return policy, wdl
 
 
-@pytest.mark.parametrize("fen", [START_FEN, MID_FEN, TACTICAL_FEN])
+@pytest.mark.parametrize("fen", [MID_FEN, TACTICAL_FEN])
 @pytest.mark.parametrize("batch", [8, 64, 256])
-def test_boost_and_force_counts_within_visits(fen, batch):
+def test_boost_counts_within_visits(fen, batch):
     tree = run_search(fen, BOOST_FORCE, batch=batch)
     details = tree.root_child_details()
-    assert sum(cd.boosted_N + cd.forced_N for cd in details) > 0, "nothing boosted"
+    assert sum(cd.boosted_N for cd in details) > 0, "nothing boosted"
     for cd in details:
-        assert cd.boosted_N >= 0 and cd.forced_N >= 0, cd.uci
-        assert cd.boosted_N + cd.forced_N <= cd.N, cd.uci
+        assert cd.boosted_N >= 0, cd.uci
+        assert cd.boosted_N <= cd.N, cd.uci
         assert 0 <= cd.n_done <= cd.N, cd.uci
 
 

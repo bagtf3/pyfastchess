@@ -25,23 +25,12 @@ MCTSNode::MCTSNode(
     const backend::Board& b,
     MCTSNode* parent_,
     uint16_t packed_from_parent_,
-    int visit_share_span_,
     uint64_t parent_hash)
     : parent(parent_), packed_from_parent(packed_from_parent_),
+      stm_white(b.white_to_move()),
       hmc(static_cast<uint8_t>(b.halfmove_clock()))
 {
     zobrist = 0ULL;
-    stm_pov = b.white_to_move() ? 1.0f : -1.0f;
-
-    // set span (guard against junk)
-    if (visit_share_span_ < 1) visit_share_span_ = 1;
-    visit_share_span = visit_share_span_;
-
-    vs_alpha = 2.0f / (visit_share_span + 1.0f);
-    vs_decay = 1.0f - vs_alpha;
-
-    last_visit = 0;
-    visit_share = 0.0f;
 
     // a sum, not a xor, so a position seen twice counts twice
     if (b.halfmove_clock() == 0) return;
@@ -65,18 +54,18 @@ backend::Board MCTSTree::board_at(const MCTSNode* n) const {
     return b;
 }
 
-void MCTSNode::update_visit_share(int current_visit, bool with_visit) {
-    int k = current_visit - last_visit;
+void MCTSTree::update_visit_share(RootChildStats& rs, int current_visit, bool with_visit) const noexcept {
+    const int k = current_visit - rs.last_visit;
 
     if (k > 0) {
-        visit_share *= std::pow(vs_decay, (float)k);
-        last_visit = current_visit;
+        rs.visit_share *= std::pow(vs_decay_, static_cast<float>(k));
+        rs.last_visit = current_visit;
     }
 
     if (with_visit) {
-        visit_share += vs_alpha;
+        rs.visit_share += vs_alpha_;
         if (k <= 0) {
-            last_visit = current_visit;
+            rs.last_visit = current_visit;
         }
     }
 }
@@ -90,9 +79,10 @@ static float prune_slack(const SearchParams& p, int root_n) {
     return remaining < 100.0f ? remaining : remaining / denom;
 }
 
-MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, float k,
+MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float k,
                                           CollectCounts* cc, backend::Board& walk,
-                                          uint8_t* pick_kind)
+                                          uint8_t* pick_kind,
+                                          std::vector<RootChildStats>* root_stats)
 {
     if (pick_kind) *pick_kind = 0;
     if (ordered_children.empty()) return nullptr;
@@ -107,10 +97,14 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, f
         // zobrist stays 0: the tree keys the leaf after its terminal check,
         // which already counts repetitions
         const uint32_t id = pool->new_body();
-        MCTSNode* ch = new (pool->body(id)) MCTSNode(walk, this, ce.packed_move,
-                                                     p.recent_visits_span, parent_hash);
+        MCTSNode* ch = new (pool->body(id)) MCTSNode(walk, this, ce.packed_move, parent_hash);
         ch->pool = pool;
         ch->s = &ce.s;
+        if (root_stats) {
+            root_stats->emplace_back();
+            root_stats->back().visit_share = 0.0f;
+            ch->root_slot = static_cast<uint8_t>(root_stats->size());
+        }
         ce.body = id;
         return ch;
     };
@@ -121,32 +115,14 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, f
         if (pc >= 0) return get_or_create_child(ordered_children[pc]);
     }
 
-    // forced visit if we found a mate. no PUCT. A mate always beats a
-    // pending Qmm force, which is dropped.
+    // forced visit if we found a mate. no PUCT.
     uint16_t forced_packed = 0;
     if (take_must_visit_packed(forced_packed)) {
         ++cc->count_must_visit;
-        qmm_force_packed = 0;
         for (size_t i = 0; i < n_child; ++i) {
             ChildEntry& ce = ordered_children[i];
             if (ce.packed_move != forced_packed) continue;
             return get_or_create_child(ce);
-        }
-    }
-
-    // forced visit to a new Qmm leader
-    const uint16_t qmm_packed = qmm_force_packed;
-    qmm_force_packed = 0;
-    if (qmm_packed) {
-        for (size_t i = 0; i < n_child; ++i) {
-            ChildEntry& ce = ordered_children[i];
-            if (ce.packed_move != qmm_packed) continue;
-            MCTSNode* ch = get_or_create_child(ce);
-            if (ch) {
-                ++ch->forced_N;
-                if (pick_kind) *pick_kind = 2;
-            }
-            return ch;
         }
     }
 
@@ -158,7 +134,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, f
     const float parentN = static_cast<float>(parent_vis);
     const float u_scale = p.c_puct * std::sqrt(parentN);
     const float pov_sign = this->get_stm_pov();
-    const float parent_q = pov_sign * this->select_q(vscale, k);
+    const float parent_q = pov_sign * this->select_q(k);
 
     const bool sharp_on = p.sharp_on_ &&
                           parent_vis >= p.sharp_lo && parent_vis <= p.sharp_hi;
@@ -240,7 +216,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, f
         ++cc->count_puct;
 
         const float prior = ce.prior;
-        const float q = (cs.n_done() > 0) ? (pov_sign * cs.select_q(vscale, k))
+        const float q = (cs.n_done() > 0) ? (pov_sign * cs.select_q(k))
             : (parent_q - p.fpu_reduction);
         const float u = u_scale * prior / (1.0f + n);
         float score = q + u;
@@ -290,7 +266,8 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float vscale, f
     best_child = get_or_create_child(ordered_children[best_idx]);
 
     if (sharp_on && best_child && best_idx != plain_idx) {
-        ++best_child->boosted_N;
+        if (root_stats && best_child->root_slot > 0)
+            ++(*root_stats)[best_child->root_slot - 1].boosted_N;
         ++cc->count_sharp;
         if (pick_kind) *pick_kind = 1;
     }
@@ -302,7 +279,7 @@ bool MCTSNode::update_bounds() noexcept {
     if (ordered_children.empty()) return false;
 
     // side to move's POV; a child not yet created is unbounded
-    const int sgn = stm_pov > 0.0f ? 1 : -1;
+    const int sgn = stm_white ? 1 : -1;
     int best_lo = -1, best_hi = -1;
     int win_plies = std::numeric_limits<int>::max(), max_plies = -1;
     uint16_t win_move = 0, loss_move = 0;
@@ -405,9 +382,10 @@ SearchContextFeatures MCTSNode::search_context_features(const backend::Board& bo
 
     SearchContextFeatures f;
     const bool white = board.white_to_move();
-    const float w = white ? value.win : value.loss;
-    const float d = value.draw;
-    const float l = white ? value.loss : value.win;
+    const WDL val = nn_wdl();
+    const float w = white ? val.win : val.loss;
+    const float d = val.draw;
+    const float l = white ? val.loss : val.win;
     float wdl_h = 0.0f;
     for (const float x : {w, d, l})
         if (x > 0.0f) wdl_h -= x * std::log(x);
@@ -502,8 +480,9 @@ MCTSTree::MCTSTree(const backend::Board& root_board, const SearchParams& params)
 
 void MCTSTree::make_root(const backend::Board& b) {
     root_stats_ = NodeStats{};
+    root_child_stats_.clear();
     root_ = new (pools_.body(pools_.new_body()))
-        MCTSNode(b, nullptr, uint16_t(0), params_.recent_visits_span);
+        MCTSNode(b, nullptr, uint16_t(0));
     root_->pool = &pools_;
     root_->s = &root_stats_;
     root_->zobrist = node_key(b);
@@ -529,8 +508,6 @@ void MCTSTree::check_walk() const {
 void MCTSTree::apply_params(const SearchParams& p) {
     if (!(p.sharp_M > 0.0f))
         throw std::invalid_argument("search params: sharp_M must be > 0");
-    if (p.qmm_gate < 0)
-        throw std::invalid_argument("search params: qmm_gate must be >= 0");
     if (p.scout_nodes < 0 || p.scout_plies < 0 || p.scout_time_us < 0)
         throw std::invalid_argument(
             "search params: scout_nodes, scout_plies and scout_time_us must be >= 0");
@@ -577,6 +554,9 @@ void MCTSTree::apply_params(const SearchParams& p) {
     qema_d_ = 1.0f - qema_a_;
     qdelta_a_ = 2.0f / (q.qdelta_span + 1.0f);
     qdelta_d_ = 1.0f - qdelta_a_;
+    const int vs_span = std::max(1, q.recent_visits_span);
+    vs_alpha_ = 2.0f / (static_cast<float>(vs_span) + 1.0f);
+    vs_decay_ = 1.0f - vs_alpha_;
 
     if (contempt_changed && root_) latch_contempt();
 
@@ -598,7 +578,6 @@ CollectCounts MCTSTree::collect_one_leaf_tagged() {
 // The ordinary 1-by-1 descent from `start`, which is always the root.
 CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     CollectCounts cc;              // per-descent counters (starts zero)
-    const float vscale = active_vscale();
     const float k = contempt_k();
 
     last_path_.clear();
@@ -647,7 +626,9 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         // pass &cc so select_child_lazy_ptr increments count_puct
         const uint32_t sharp_before = cc.count_sharp;
         uint8_t pick_kind = 0;
-        MCTSNode* child = node->select_child_lazy_ptr(params_, vscale, k, &cc, walk_, &pick_kind);
+        MCTSNode* child = node->select_child_lazy_ptr(
+            params_, k, &cc, walk_, &pick_kind,
+            node == root_ ? &root_child_stats_ : nullptr);
         if (cc.count_sharp != sharp_before)
             ++sharp_by_depth_[std::min(last_path_.size() - 1, kSharpDepths - 1)];
 
@@ -680,17 +661,17 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     cc.depth = static_cast<uint32_t>(last_path_.size() - 1);
 
     // IMPORTANT terminal checks must go first to catch draws (3fold, 50move)
-    // Known terminal — node->value is already WDL, pass directly
+    // Known terminal — node's nn_wdl and nn_mch hold exact terminal values
     if (node->is_terminal) {
         cc.tag = CollectTag::TERMINAL;
-        back_up_along_path(node, node->value);
+        back_up_along_path(node, node->nn_wdl(), node->nn_mch_val());
         return cc;
     }
 
-    // Proven: backs up its exact result like a terminal
+    // Proven: backs up its exact result (both WDL and MCH) like a terminal
     if (sticky && node->is_proven()) {
         cc.tag = CollectTag::TERMINAL;
-        back_up_along_path(node, node->proven_wdl());
+        back_up_along_path(node, node->proven_wdl(), node->proven_mch());
         return cc;
     }
 
@@ -702,15 +683,19 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         node->is_terminal = true;
         node->is_expanded = true;
         const float tv_f = *tom.terminal_value;
-        if (tv_f > 0.0f)       node->value = WDL{1.0f, 0.0f, 0.0f};
-        else if (tv_f < 0.0f)  node->value = WDL{0.0f, 0.0f, 1.0f};
-        else                   node->value = WDL{0.0f, 1.0f, 0.0f};
-        node->Qema = tv_f;
+        WDL twdl;
+        float tmch = 0.0f;
+        if (tv_f > 0.0f)       { twdl = WDL{1.0f, 0.0f, 0.0f}; tmch =  1.0f; }
+        else if (tv_f < 0.0f)  { twdl = WDL{0.0f, 0.0f, 1.0f}; tmch = -1.0f; }
+        else                   { twdl = WDL{0.0f, 1.0f, 0.0f}; tmch =  0.0f; }
+        node->set_nn_wdl(twdl);
+        node->set_nn_mch(tmch);
+        if (node->root_slot > 0) root_stats_of(node).Qema = tv_f;
         const int8_t tb = static_cast<int8_t>(tv_f > 0.0f ? 1 : tv_f < 0.0f ? -1 : 0);
         node->s->set_bounds(tb, tb);
         node->s->end_plies = 0;
         cc.tag = CollectTag::TERMINAL;
-        back_up_along_path(node, node->value);
+        back_up_along_path(node, twdl, tmch);
         return cc;
     }
     
@@ -734,10 +719,15 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
         // N was already incremented during descent; just backprop the cached
         // value, or with sticky_bounds the exact result of a proven entry.
-        node->value = pe->nn_wdl();
-        node->Qema  = node->value.win - node->value.loss;
-        back_up_along_path(node, sticky && node->is_proven() ? node->proven_wdl()
-                                                             : node->value);
+        const WDL nn_wdl = pe->nn_wdl();
+        const float nn_mch = pe->nn_mch_val();
+        node->set_nn_wdl(nn_wdl);
+        node->set_nn_mch(nn_mch);
+        if (node->root_slot > 0) root_stats_of(node).Qema = nn_wdl.win - nn_wdl.loss;
+        const bool proven_override = sticky && node->is_proven();
+        back_up_along_path(node,
+                           proven_override ? node->proven_wdl() : nn_wdl,
+                           proven_override ? node->proven_mch() : nn_mch);
 
         cc.tag = CollectTag::CACHED;
         return cc;
@@ -752,7 +742,7 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     // it backs up like a terminal and skips the network
     if (sticky && node != start && node->is_proven()) {
         cc.tag = CollectTag::TERMINAL;
-        back_up_along_path(node, node->proven_wdl());
+        back_up_along_path(node, node->proven_wdl(), node->proven_mch());
         return cc;
     }
 
@@ -761,9 +751,10 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     if (re && re->has_wdl) {
         // STM flip: raw cache holds STM-POV; flip to white-POV for black nodes
         WDL wdl_white_pov = re->wdl;
-        if (node->get_stm_pov() < 0.0f) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
+        if (!node->stm_white) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
+        const float mch_white_pov = node->get_stm_pov() * clampf(re->mch, -1.0f, 1.0f);
 
-        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true);
+        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true, mch_white_pov);
 
         node->is_pending = false;
         node->is_inflight = false;
@@ -790,13 +781,12 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
     return cc;
 }
 
-// A blocked descent gives back the visits (and boost/force counts) it took on its path.
+// A blocked descent gives back the visits (and boost counts) it took on its path.
 void MCTSTree::undo_blocked_path() {
     for (size_t i = 0; i < last_path_.size(); ++i) {
         MCTSNode* n = last_path_[i];
         n->add_visit(-1);
-        if (last_path_kind_[i] == 1) --n->boosted_N;
-        else if (last_path_kind_[i] == 2) --n->forced_N;
+        if (last_path_kind_[i] == 1 && n->root_slot > 0) --root_stats_of(n).boosted_N;
     }
     last_path_.clear();
     last_path_kind_.clear();
@@ -932,7 +922,8 @@ void MCTSTree::apply_result(
     MCTSNode* node,
     const std::vector<PriorEntry>& move_priors,
     WDL wdl_white_pov,
-    bool cache
+    bool cache,
+    float mch_white_pov
 ) {
     if (!node) return;
 
@@ -940,18 +931,28 @@ void MCTSTree::apply_result(
     assert(n <= 256);
 
     // move_priors and ordered_children are both in movegen order --
-    // direct indexed assignment, no map needed.
-    for (size_t i = 0; i < n; ++i)
+    // direct indexed assignment, no map needed. Capture move_sig before sorting.
+    uint16_t movegen_packed[256];
+    for (size_t i = 0; i < n; ++i) {
+        movegen_packed[i] = node->ordered_children[i].packed_move;
         node->ordered_children[i].raw_prior = move_priors[i].raw_prior;
+    }
+    const uint16_t move_sig = flat_move_list_sig(movegen_packed, static_cast<int>(n));
     set_search_priors(node->ordered_children.begin(), n);
 
     // stable-sort in-place by search prior descending; the priors-cache write
-    // below stores the raw priors in the same order.
+    // below stores the legal-move indexes and raw priors in the same order.
     uint16_t perm[256];
     for (size_t i = 0; i < n; ++i) perm[i] = static_cast<uint16_t>(i);
     std::stable_sort(perm, perm + n, [&](uint16_t a, uint16_t b) {
         return node->ordered_children[a].prior > node->ordered_children[b].prior;
     });
+    uint8_t slot_idxs[256];
+    float raw_sorted[256];
+    for (size_t i = 0; i < n; ++i) {
+        slot_idxs[i] = static_cast<uint8_t>(perm[i]);
+        raw_sorted[i] = float(node->ordered_children[perm[i]].raw_prior);
+    }
     bool done[256] = {};
     for (size_t i = 0; i < n; ++i) {
         if (done[i] || perm[i] == i) continue;
@@ -972,21 +973,17 @@ void MCTSTree::apply_result(
 
     // rounded as the cache stores it, so a later cache hit matches exactly
     wdl_white_pov = round_f16(wdl_white_pov);
+    mch_white_pov = float(f16(clampf(mch_white_pov, -1.0f, 1.0f)));
     node->children_have_priors = true;
     const float q = wdl_white_pov.win - wdl_white_pov.loss;
-    node->value = wdl_white_pov;
-    node->Qema  = q;
+    node->set_nn_wdl(wdl_white_pov);
+    node->set_nn_mch(mch_white_pov);
+    if (node->root_slot > 0) root_stats_of(node).Qema = q;
 
     if (cache) {
-        // the children are sorted now; the cache keeps the leading FLAT_K
-        uint16_t moves[256];
-        float raw[256];
-        for (size_t i = 0; i < n; ++i) {
-            moves[i] = node->ordered_children[i].packed_move;
-            raw[i] = float(node->ordered_children[i].raw_prior);
-        }
         uint64_t key = (node->zobrist != 0) ? node->zobrist : node_key(board_at(node));
-        priors_cache().insert(key, wdl_white_pov, moves, raw, static_cast<int>(n));
+        priors_cache().insert(key, wdl_white_pov, mch_white_pov, move_sig,
+                              slot_idxs, raw_sorted, static_cast<int>(n));
     }
 
     // auto-apply Dirichlet noise when root gets its first priors (after cache write)
@@ -995,97 +992,16 @@ void MCTSTree::apply_result(
         noise_added_ = true;
     }
 
-    back_up_along_path(node, wdl_white_pov);
+    const bool proven_override = params_.sticky_bounds && node->is_proven();
+    back_up_along_path(node,
+                       proven_override ? node->proven_wdl() : wdl_white_pov,
+                       proven_override ? node->proven_mch() : mch_white_pov);
 }
 
-// Qmm values are white-POV: white to move wants higher, black lower.
-static inline bool qmm_better(float stm, float a, float b) {
-    return (stm > 0.0f) ? (a > b) : (a < b);
-}
-
-// A child's value as its parent's Qmm sees it: the child's own Qmm once set,
-// else its mean over completed backups. False until the child has `gate`
-// completed backups; terminals are exact and qualify at one.
-static inline bool qmm_cand(const MCTSNode* ch, int gate, float& v) {
-    if (!ch || ch->s->n_done() < (ch->is_terminal ? 1 : gate)) return false;
-    v = ch->Qmm_is_set ? ch->Qmm : ch->s->W() / static_cast<float>(ch->s->n_done());
-    return true;
-}
-
-static void qmm_rescan(MCTSNode* p, int gate) {
-    const float stm = p->get_stm_pov();
-    bool found = false;
-    float best = 0.0f;
-    float second = -stm * std::numeric_limits<float>::infinity();
-    uint16_t best_packed = 0;
-
-    for (const auto& ce : p->ordered_children) {
-        float v;
-        if (!qmm_cand(p->kid(ce), gate, v)) continue;
-        if (!found || qmm_better(stm, v, best)) {
-            if (found) second = best;
-            best = v;
-            best_packed = ce.packed_move;
-            found = true;
-        } else if (qmm_better(stm, v, second)) {
-            second = v;
-        }
-    }
-
-    p->Qmm_is_set = found;
-    if (!found) return;
-    p->Qmm = best;
-    p->Qmm_second = second;
-    p->Qmm_best_packed = best_packed;
-}
-
-// Incremental update of p's Qmm after a backup through its child ch.
-// Qmm_second is never lowered outside a rescan, so it can only be stale-high;
-// an owner that still beats it is therefore still the true best.
-// Eligibility only grows, so an ineligible ch cannot change anything.
-static void qmm_update(MCTSNode* p, const MCTSNode* ch, int gate, int min_visits) {
-    if (p->s->n_done() < min_visits) return;
-
-    float v;
-    if (!qmm_cand(ch, gate, v)) return;
-    if (!p->Qmm_is_set) {
-        qmm_rescan(p, gate);
-        return;
-    }
-    const float stm = p->get_stm_pov();
-
-    if (ch->packed_from_parent == p->Qmm_best_packed) {
-        p->Qmm = v;
-        if (qmm_better(stm, p->Qmm_second, v)) qmm_rescan(p, gate);
-        return;
-    }
-
-    if (qmm_better(stm, v, p->Qmm)) {
-        p->Qmm_second = p->Qmm;
-        p->Qmm = v;
-        p->Qmm_best_packed = ch->packed_from_parent;
-    } else if (qmm_better(stm, v, p->Qmm_second)) {
-        p->Qmm_second = v;
-    }
-}
-
-// n's Qmm leader just changed to a different move. A pending mate
-// must-visit blocks the force; the mate slot for n is always written in the
-// child's backprop iteration, before n's own Qmm update.
-void MCTSTree::on_qmm_new_best(MCTSNode* n) {
-    if (!params_.qmm_force) return;
-    if (n->must_visit_packed) return;
-    n->qmm_force_packed = n->Qmm_best_packed;
-}
-
-//  Accumulates p_win/p_draw/p_loss and recomputes Q.
-void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
+// Accumulates W_sum, M_sum, and D along the path to root.
+void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl, float mch_white) {
     if (!leaf) return;
 
-    // raw throughout; vscale applies only at selection (select_q). The leaf
-    // decides network vs terminal for every node on the path; with
-    // sticky_bounds a proven leaf counts as a terminal. Bounds move up, and
-    // into the cache, while they keep changing.
     const bool is_terminal = leaf->is_terminal ||
                              (params_.sticky_bounds && leaf->is_proven());
     bool bounds_live = leaf->is_proven();
@@ -1096,15 +1012,12 @@ void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
         MCTSNode* prev = last;   // the child just finalised, null at the leaf
         last = n;
 
-        // WDL accumulation and Q recompute always happen, including at root.
+        // WDL + MCH accumulation always happens, including at root.
         // Capture q_pre before the update for Qdelta_sign below.
         const float q_pre = n->s->Q();
-        n->s->D += wdl.draw;
-        if (is_terminal) {
-            n->s->W_t += v_scalar;
-        } else {
-            n->s->W_nt += v_scalar;
-        }
+        n->s->D     += wdl.draw;
+        n->s->W_sum += v_scalar;
+        n->s->M_sum += mch_white;
         assert(n->s->not_done > 0);
         --n->s->not_done;
         if (params_.cache_priors_start > 0) maybe_update_cache_priors(n);
@@ -1114,11 +1027,6 @@ void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
                 mate_tt().store_bounds(n->zobrist, n->proof_sig(), n->s->lo(),
                                        n->s->hi(), n->s->end_plies, n->proof_move);
         }
-        if (prev) {
-            const uint16_t old_owner = n->Qmm_is_set ? n->Qmm_best_packed : 0;
-            qmm_update(n, prev, qmm_gate_visits(), params_.qmm_min_visits);
-            if (old_owner && n->Qmm_best_packed != old_owner) on_qmm_new_best(n);
-        }
 
         if (n == root_ && !contempt_latched_) latch_contempt();
 
@@ -1127,16 +1035,15 @@ void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl) {
 
         const float pov = p->get_stm_pov();
 
-        // Only root+1 carries these: ChildDetail is the sole consumer and it
-        // reads root's children. Crediting visit_share here rather than at
-        // selection makes the unit one delivered visit, so a BLOCKED descent
-        // -- which never backs up -- credits nothing.
-        if (p == root_) {
-            // sign of (v - Q_pre) relative to STM POV
+        // Only root+1 carries these: ChildDetail and controller check-ins read
+        // root's children. Crediting visit_share here rather than at selection
+        // makes the unit one delivered visit, so a BLOCKED descent credits nothing.
+        if (p == root_ && n->root_slot > 0) {
+            RootChildStats& rs = root_stats_of(n);
             const float s = ((v_scalar > q_pre) - (v_scalar < q_pre)) * pov;
-            n->Qdelta_sign = n->Qdelta_sign * qdelta_d_ + qdelta_a_ * s;
-            n->Qema = n->Qema * qema_d_ + qema_a_ * v_scalar;
-            n->update_visit_share(p->visit_count() - 1, true);
+            rs.Qdelta_sign = rs.Qdelta_sign * qdelta_d_ + qdelta_a_ * s;
+            rs.Qema = rs.Qema * qema_d_ + qema_a_ * v_scalar;
+            update_visit_share(rs, p->visit_count() - 1, true);
         }
 
         if (is_terminal) {
@@ -1167,7 +1074,7 @@ constexpr float CACHE_PRIORS_PACK = 0.5f;
 // pack: the visited moves furthest from their raw priors by visit share.
 // When its most-visited move differs from its top raw prior, or the pack's
 // deviations sum past CACHE_PRIORS_PACK, the cache entry takes the pack's
-// moves and visit shares; otherwise an override set earlier is cleared.
+// legal-move indexes and visit shares; otherwise an override set earlier is cleared.
 // Either way only from more backups than the entry's last write or clear.
 void MCTSTree::maybe_update_cache_priors(MCTSNode* n) {
     const int nd = n->s->n_done();
@@ -1184,9 +1091,18 @@ void MCTSTree::maybe_update_cache_priors(MCTSNode* n) {
     const uint16_t n16 = static_cast<uint16_t>(std::min(nd, int{UINT16_MAX}));
     if (n16 <= e->prior_n) return;
 
-    // children are re-sorted during search; find moves by packed move, and
-    // the top raw prior from the entry (stored in raw-prior order)
-    const uint16_t raw_top = e->slots[0].packed_move;
+    // Regenerate movegen order (rare: only at checkpoints) to map packed moves
+    // to their uint8_t legal-move index in FlatEntry.
+    const backend::Board nb = board_at(n);
+    chess::Movelist ml;
+    chess::movegen::legalmoves(ml, nb.raw_board());
+    const int n_legal = static_cast<int>(ml.size());
+    if (e->n_legal != n_legal || e->slot_idx[0] >= n_legal) return;
+    uint16_t raw_moves[256];
+    for (int i = 0; i < n_legal; ++i) raw_moves[i] = ml[i].move();
+    if (e->move_sig != flat_move_list_sig(raw_moves, n_legal)) return;
+
+    const uint16_t raw_top = raw_moves[e->slot_idx[0]];
     int raw_top_n = -1, top_n = 0, total = 0, visited = 0;
     const auto& kids = n->ordered_children;
     for (size_t i = 0; i < kids.size(); ++i) {
@@ -1228,13 +1144,21 @@ void MCTSTree::maybe_update_cache_priors(MCTSNode* n) {
         if (had && r == BlendResult::WRITTEN) ++cache_priors_clears_;
         return;
     }
-    uint16_t moves[FLAT_TOP];
+    uint8_t move_idxs[FLAT_TOP];
     float shares[FLAT_TOP];
+    int out_k = 0;
     for (int j = 0; j < k; ++j) {
-        moves[j] = kids[idx[j]].packed_move;
-        shares[j] = kids[idx[j]].s.n_done() / static_cast<float>(total);
+        const uint16_t pm = kids[idx[j]].packed_move;
+        int found = -1;
+        for (int m = 0; m < n_legal; ++m) {
+            if (ml[m].move() == pm) { found = m; break; }
+        }
+        if (found < 0) continue;
+        move_idxs[out_k] = static_cast<uint8_t>(found);
+        shares[out_k] = kids[idx[j]].s.n_done() / static_cast<float>(total);
+        ++out_k;
     }
-    r = priors_cache().update_priors(n->zobrist, nd, moves, shares, k);
+    r = priors_cache().update_priors(n->zobrist, nd, move_idxs, shares, out_k);
     if (r == BlendResult::WRITTEN) ++cache_priors_writes_;
 }
 
@@ -1291,18 +1215,18 @@ static float cache_priors_weight(int n, int s) {
 // moves at their visit shares, every other move at its raw prior scaled to
 // the rest of the visits. The raw priors themselves are left as they are.
 static void cache_priors_base(const FlatEntry& e, const MCTSNode::ChildEntry* run,
-                              int n, int start, float* out) {
+                              const uint8_t* run_idx, int n, int start, float* out) {
     float comp[256];
     bool top[256];
     float shares = 0.0f;
-    for (int j = 0; j < FLAT_TOP && e.top_moves[j]; ++j)
+    for (int j = 0; j < FLAT_TOP && e.top_idx[j] != FLAT_EMPTY_IDX; ++j)
         shares += e.top_shares[j] / 255.0f;
     float rest_raw = 0.0f;
     int n_rest = 0;
     for (int i = 0; i < n; ++i) {
         top[i] = false;
-        for (int j = 0; j < FLAT_TOP && e.top_moves[j]; ++j) {
-            if (run[i].packed_move == e.top_moves[j]) {
+        for (int j = 0; j < FLAT_TOP && e.top_idx[j] != FLAT_EMPTY_IDX; ++j) {
+            if (run_idx[i] == e.top_idx[j]) {
                 comp[i] = e.top_shares[j] / 255.0f;
                 top[i] = true;
                 break;
@@ -1331,8 +1255,8 @@ static void cache_priors_base(const FlatEntry& e, const MCTSNode::ChildEntry* ru
 // Expands a node with no children from its priors-cache entry. The stored
 // moves come first, in their cached (prior-sorted) order, then the legal moves
 // the entry left out, in movegen order, sharing the tail mass evenly. Returns
-// false, expanding nothing, when the entry does not account for exactly this
-// position's legal moves.
+// false, expanding nothing, when the entry does not match this position's
+// legal-move list signature or count.
 bool MCTSTree::expand_from_cache(MCTSNode* node, const FlatEntry& e,
                                  const chess::Movelist& moves, uint64_t key) {
     const int n = static_cast<int>(moves.size());
@@ -1342,48 +1266,47 @@ bool MCTSTree::expand_from_cache(MCTSNode* node, const FlatEntry& e,
         return false;
     }
 
-    uint16_t tail[256];
-    int nt = 0;
-    if (n > ns) {
-        // left-out moves: a from/to bitset of the stored moves, except
-        // promotions (several share a from/to), which match exactly
-        uint64_t seen[64] = {};
-        for (int j = 0; j < ns; ++j) {
-            const uint16_t m = e.slots[j].packed_move & 0xFFF;
-            seen[m >> 6] |= uint64_t{1} << (m & 63);
-        }
-        for (const chess::Move& mv : moves) {
-            const uint16_t pm = mv.move();
-            bool stored;
-            if ((pm & 0xC000) == chess::Move::PROMOTION) {
-                stored = false;
-                for (int j = 0; j < ns && !stored; ++j) stored = e.slots[j].packed_move == pm;
-            } else {
-                const uint16_t m = pm & 0xFFF;
-                stored = (seen[m >> 6] >> (m & 63)) & 1;
-            }
-            if (!stored) tail[nt++] = pm;
-        }
-        if (ns + nt != n) {
-            priors_cache().note_invariant_fail(key, n, ns + nt);
+    uint16_t raw_moves[256];
+    for (int i = 0; i < n; ++i) raw_moves[i] = moves[i].move();
+    if (e.move_sig != flat_move_list_sig(raw_moves, n)) {
+        priors_cache().note_invariant_fail(key, n, e.n_legal);
+        return false;
+    }
+
+    bool seen[256] = {};
+    for (int j = 0; j < ns; ++j) {
+        const uint8_t idx = e.slot_idx[j];
+        if (idx >= n || seen[idx]) {
+            priors_cache().note_invariant_fail(key, n, ns);
             return false;
         }
-        priors_cache().note_trunc_hit();
+        seen[idx] = true;
     }
 
     MCTSNode::ChildEntry* run = new_children(node, static_cast<size_t>(n));
+    uint8_t run_idx[256];
     for (int j = 0; j < ns; ++j) {
-        run[j].packed_move = e.slots[j].packed_move;
-        run[j].raw_prior   = e.slots[j].raw_prior;
+        const uint8_t idx = e.slot_idx[j];
+        run[j].packed_move = raw_moves[idx];
+        run[j].raw_prior   = e.slot_prior[j];
+        run_idx[j] = idx;
     }
-    const f16 share(nt ? float(e.tail_mass) / static_cast<float>(nt) : 0.0f);
-    for (int t = 0; t < nt; ++t) {
-        run[ns + t].packed_move = tail[t];
-        run[ns + t].raw_prior   = share;
+    const int nt = n - ns;
+    if (nt > 0) {
+        priors_cache().note_trunc_hit();
+        const f16 share(e.tail_mass() / static_cast<float>(nt));
+        int pos = ns;
+        for (int i = 0; i < n; ++i) {
+            if (seen[i]) continue;
+            run[pos].packed_move = raw_moves[i];
+            run[pos].raw_prior   = share;
+            run_idx[pos] = static_cast<uint8_t>(i);
+            ++pos;
+        }
     }
     if (params_.cache_priors_start > 0 && e.has_override()) {
         float base[256];
-        cache_priors_base(e, run, n, params_.cache_priors_start, base);
+        cache_priors_base(e, run, run_idx, n, params_.cache_priors_start, base);
         set_search_priors(run, static_cast<size_t>(n), base);
     } else {
         set_search_priors(run, static_cast<size_t>(n));
@@ -1625,9 +1548,10 @@ void MCTSTree::resolve_inflight() {
 
         // STM flip: raw cache holds STM-POV; flip to white-POV for black nodes
         WDL wdl_white_pov = re->wdl;
-        if (node->get_stm_pov() < 0.0f) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
+        if (!node->stm_white) std::swap(wdl_white_pov.win, wdl_white_pov.loss);
+        const float mch_white_pov = node->get_stm_pov() * clampf(re->mch, -1.0f, 1.0f);
 
-        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true);
+        apply_result(node, build_priors(node, re), wdl_white_pov, /*cache=*/true, mch_white_pov);
 
         node->is_inflight = false;
 
@@ -1805,25 +1729,28 @@ std::vector<ChildDetail> MCTSTree::root_child_details() {
         cd.raw_prior = ce.raw_prior;
 
         if (ch) {
-            // need to do this first to capture true last visit
-            cd.last_visit = ch->last_visit;
-            cd.boosted_N = ch->boosted_N;
-            ch->update_visit_share(tick, false);
+            if (ch->root_slot > 0) {
+                RootChildStats& rs = root_stats_of(ch);
+                // need to do this first to capture true last visit
+                cd.last_visit = rs.last_visit;
+                cd.boosted_N = rs.boosted_N;
+                update_visit_share(rs, tick, false);
+                cd.Qema = rs.Qema;
+                cd.Qdelta_sign = rs.Qdelta_sign;
+                cd.visit_share = rs.visit_share;
+            }
             cd.N = ch->visit_count();
             cd.Q = ch->s->Q();
-            cd.Qema = ch->Qema;
-            cd.Qdelta_sign = ch->Qdelta_sign;
             cd.is_terminal = ch->is_terminal;
-            cd.value = ch->value.win - ch->value.loss;
+            const WDL val = ch->nn_wdl();
+            cd.value = val.win - val.loss;
             // completed backups only; N also counts pending descents
             const float inv = (ch->s->n_done() > 0) ? 1.0f / static_cast<float>(ch->s->n_done()) : 0.0f;
             cd.win  = ch->s->p_win()  * inv;
             cd.draw = ch->s->p_draw() * inv;
             cd.loss = ch->s->p_loss() * inv;
-            cd.visit_share = ch->visit_share;
-            // below the gate, report the plain mean
-            if (!qmm_cand(ch, qmm_gate_visits(), cd.Qmm)) qmm_cand(ch, 1, cd.Qmm);
-            cd.forced_N = ch->forced_N;
+            cd.mch  = ch->s->mch_mean();
+            cd.nn_mch = ch->nn_mch_val();
             cd.n_done = ch->s->n_done();
             cd.Q_eff = ch->q_eff(contempt_k());
             cd.lo = ch->s->lo();
@@ -1920,10 +1847,8 @@ std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string
 
         if (best_idx == NO_MOVE_IDX || best_N <= 0 || !best_ch) break;
 
-        float qmm = best_ch->s->Q();
-        if (!qmm_cand(best_ch, qmm_gate_visits(), qmm)) qmm_cand(best_ch, 1, qmm);
         pv.push_back(PVItem{backend::Board::uci_from_packed(best_ch->packed_from_parent),
-                            best_N, best_prior, best_ch->s->Q(), qmm});
+                            best_N, best_prior, best_ch->s->Q(), best_ch->s->mch_mean()});
         node = best_ch;
     }
     return pv;
@@ -2033,7 +1958,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
     const int tick = r->visit_count() - 1;
     const float per_gain = 1.0f / static_cast<float>(
         std::max(1, r->visit_count() - ctrl_.last_root_n));
-    float share[4] = {}, q[4] = {}, qema[4] = {}, qmm[4] = {};
+    float share[4] = {}, q[4] = {}, qema[4] = {};
     bool has_q[4] = {};
     int base = 4;
     for (int s = 0; s < 4; ++s) {
@@ -2057,21 +1982,21 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
         o[0] = share[s];
         o[2] = (top_n[s] - prev) * per_gain;
         if (c && c->s->n_done() > 0) {
-            // below the gate, the plain mean, as root_child_details reports it
-            float qmm_white = 0.0f;
-            if (!qmm_cand(c, qmm_gate_visits(), qmm_white)) qmm_cand(c, 1, qmm_white);
-            // visit_share decays lazily; bring it to the current tick
-            const int idle = std::max(0, tick - c->last_visit);
             has_q[s] = true;
             // Same completed-backup mean used by PUCT.
             q[s] = flip * c->s->Q();
-            qema[s] = flip * c->Qema;
-            qmm[s] = flip * qmm_white;
-            o[1] = c->visit_share * std::pow(c->vs_decay, static_cast<float>(idle));
+            if (c->root_slot > 0) {
+                const RootChildStats& rs = root_stats_of(c);
+                const int idle = std::max(0, tick - rs.last_visit);
+                qema[s] = flip * rs.Qema;
+                o[1] = rs.visit_share * std::pow(vs_decay_, static_cast<float>(idle));
+                o[6] = rs.Qdelta_sign;   // backup stores it in the root's STM POV
+            } else {
+                qema[s] = q[s];
+            }
             o[3] = q[s];
             o[4] = qema[s];
-            o[5] = qmm[s];
-            o[6] = c->Qdelta_sign;   // backup stores it in the root's STM POV
+            o[5] = q[s];
         }
         o[7] = rp;
         o[8] = rank / CK_PRIOR_RANK;
@@ -2097,7 +2022,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
     lead[1] = (q[0] - q[1]) * CK_Q_GAP2;
     lead[2] = (q[0] - best_q) * CK_Q_GAP;
     lead[3] = (q[0] - qema[0]) * CK_Q_GAP;
-    lead[4] = (q[0] - qmm[0]) * CK_Q_GAP;
+    lead[4] = 0.0f;
     lead[5] = (qema[0] - best_qema) * CK_Q_GAP;
     lead[6] = share[0] - share[1];
     lead[7] = step.changes / CK_LEADER_CHANGES;
@@ -2151,13 +2076,6 @@ void MCTSTree::commit_check_in(const LeaderStep& step) {
     snapshot_root_visits(ctrl_.last_visits);
 }
 
-float MCTSTree::active_vscale() const {
-    if (params_.vscale_gate_q <= 0.0f) return params_.vscale;
-    const MCTSNode* r = root_;
-    const bool decided = r && r->s->n_done() > 0 && std::fabs(r->s->Q()) > params_.vscale_gate_q;
-    return decided ? params_.vscale : 1.0f;
-}
-
 // --- search controller ---
 
 void MCTSTree::root_value_unscaled(float& q, float& d) const {
@@ -2165,7 +2083,6 @@ void MCTSTree::root_value_unscaled(float& q, float& d) const {
     const MCTSNode* r = root_;
     const float backed = r ? r->s->p_win() + r->s->p_draw() + r->s->p_loss() : 0.0f;
     if (backed <= 0.0f) return;
-    // p_win/p_loss accumulate raw (white-POV) WDL, so vscale never enters
     q = (r->s->p_win() - r->s->p_loss()) / backed * r->get_stm_pov();
     d = r->s->p_draw() / backed;
 }
@@ -2186,9 +2103,14 @@ std::vector<int> MCTSTree::ranked_children(const MCTSNode* node, int k) const {
         // completed-backup mean W / n_done, side to move's POV; a child with
         // no completed backup has no value yet and ranks below any that do
         key.q = (c && c->s->n_done() > 0) ? flip * c->s->W() / static_cast<float>(c->s->n_done()) : -INFINITY;
-        // visit_share decays lazily; bring it to the current tick
-        key.share = c ? c->visit_share * std::pow(c->vs_decay,
-                        static_cast<float>(std::max(0, tick - c->last_visit))) : 0.0f;
+        // visit_share decays lazily; bring it to the current tick (root children only)
+        if (c && c->root_slot > 0) {
+            const RootChildStats& rs = root_stats_of(c);
+            key.share = rs.visit_share * std::pow(vs_decay_,
+                            static_cast<float>(std::max(0, tick - rs.last_visit)));
+        } else {
+            key.share = 0.0f;
+        }
         key.prior = kids[i].prior;
     }
     auto ahead = [&](int a, int b) {
@@ -2362,7 +2284,9 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
                           const ScoutLimits& lim, const MateTTEntry* tt_entry) {
     const SearchParams& p = params_;
     if (!p.scout_on_ || node->scouted || node->is_proven()) return;
-    if (node->parent && std::fabs(node->parent->s->Q()) < p.scout_gate) return;
+    if (node->parent && p.scout_mch_gate > 0.0f &&
+        std::fabs(node->parent->s->mch_mean()) < p.scout_mch_gate)
+        return;
     node->scouted = true;
 
     const int plies = lim.plies;
@@ -2387,7 +2311,7 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
     if (!r.result) return;
     ++(r.result > 0 ? s.wins : s.losses);
 
-    const int8_t v = static_cast<int8_t>((r.result > 0) == (node->stm_pov > 0.0f) ? 1 : -1);
+    const int8_t v = static_cast<int8_t>((r.result > 0) == node->stm_white ? 1 : -1);
     node->s->set_bounds(v, v);
     node->s->end_plies = static_cast<int16_t>(r.plies);
     node->proof_move = r.move;
@@ -2400,8 +2324,10 @@ MCTSTree::NNResult MCTSTree::emulate_nn_result() const {
     const MCTSNode* r = root_;
     if (!r || !r->is_expanded || !r->children_have_priors) return result;
 
-    result.value = r->value.win - r->value.loss;
-    result.wdl   = r->value;
+    const WDL wdl = r->nn_wdl();
+    result.value = wdl.win - wdl.loss;
+    result.mch   = r->nn_mch_val();
+    result.wdl   = wdl;
     result.raw_priors.reserve(r->ordered_children.size());
     for (size_t i = 0; i < r->ordered_children.size(); ++i)
         result.raw_priors.emplace_back(
@@ -2443,7 +2369,7 @@ ExpandedNode make_expanded_node(
             run[i].raw_prior = raw_priors[i].second;
         }
     }
-    node->value = wdl_white_pov;
+    node->set_nn_wdl(wdl_white_pov);
     node->children_have_priors = true;
     node->is_expanded = true;
     out.node = node;

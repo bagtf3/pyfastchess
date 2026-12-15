@@ -42,14 +42,16 @@ struct RawEntry {
 
     // WDL probabilities (softmaxed, STM-POV from Python; flipped to white-POV before priors cache)
     WDL wdl;
+    // Mate closeness head output in [-1, 1] (STM-POV from Python; flipped to white-POV before priors cache)
+    float mch = 0.0f;
     bool has_wdl = false;
 
     RawEntry() = default;
 
     // ctor for full policy vector
-    RawEntry(WDL w, std::vector<float>&& policy_vec)
+    RawEntry(WDL w, std::vector<float>&& policy_vec, float m = 0.0f)
       : p_policy(std::move(policy_vec)), has_policy(true),
-        wdl(w), has_wdl(true) {}
+        wdl(w), mch(m), has_wdl(true) {}
 };
 
 
@@ -75,7 +77,7 @@ class RawPolicyCache {
 public:
     explicit RawPolicyCache(size_t capacity = 72000);
 
-    void bulk_insert(std::vector<std::tuple<uint64_t, WDL, std::vector<float>>>&& batch);
+    void bulk_insert(std::vector<std::tuple<uint64_t, WDL, std::vector<float>, float>>&& batch);
 
     const RawEntry* lookup(uint64_t key) const;
     void erase(uint64_t key);

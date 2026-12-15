@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -15,35 +16,57 @@
 // the other legal moves. clear() bumps a generation; entries of an older
 // generation are empty. Key 0 is never stored (the search's "no key").
 
-constexpr int FLAT_K = 40;
-constexpr int FLAT_TOP = 5;   // moves kept by update_priors
+constexpr int FLAT_K = 35;
+constexpr int FLAT_TOP = 5;            // moves kept by update_priors
+constexpr uint8_t FLAT_EMPTY_IDX = 0xFF; // sentinel for unused override slot
 // stored visit shares are clamped to [FLAT_SHARE_MIN, FLAT_SHARE_MAX] / 255
 constexpr int FLAT_SHARE_MIN = 1;
 constexpr int FLAT_SHARE_MAX = 200;
 
-struct FlatSlot {
-    uint16_t packed_move;
-    f16 raw_prior;
-};
+// 16-bit FNV-1a signature over legal moves in movegen order. Verified on every
+// cache hit alongside n_legal to guard against Zobrist collisions and stale
+// move-index tables.
+inline uint16_t flat_move_list_sig(const uint16_t* packed_moves, int n) noexcept {
+    uint32_t h = 2166136261u ^ static_cast<uint32_t>(n);
+    for (int i = 0; i < n; ++i) {
+        h ^= packed_moves[i];
+        h *= 16777619u;
+    }
+    return static_cast<uint16_t>((h >> 16) ^ (h & 0xFFFFu));
+}
 
 struct alignas(64) FlatEntry {
-    f16 nn_win, nn_draw, nn_loss;            // NN WDL, white-POV
-    f16 tail_mass;                           // raw prior mass not in slots
-    uint8_t n_legal = 0;
-    uint8_t n_stored = 0;
-    // A search's override: moves and their visit shares (out of 255), set by
-    // the search's cache priors check-ins. prior_n is the n of
-    // the last write or clear (0 = none), mirrored in the header;
-    // top_moves[0] == 0 means no override.
-    uint16_t prior_n = 0;
-    uint16_t top_moves[FLAT_TOP] = {};
-    uint8_t top_shares[FLAT_TOP] = {};
-    FlatSlot slots[FLAT_K];
+    f16 nn_win, nn_loss, nn_mch;             // 6 B: NN W/L and MCH, white-POV (D = max(0, 1 - W - L))
+    uint16_t move_sig = 0;                   // 2 B: legal-move list signature in movegen order
+    uint16_t prior_n = 0;                    // 2 B: n_done of last override write/clear (0 = none)
+    f16 slot_prior[FLAT_K];                  // 70 B: top FLAT_K raw priors, descending
+    uint8_t slot_idx[FLAT_K];                // 35 B: legal-move index (0..217) in movegen order
+    // A search's override: legal-move indexes and their visit shares (out of
+    // 255), set by the search's cache priors check-ins.
+    // top_idx[0] == FLAT_EMPTY_IDX means no override.
+    uint8_t top_idx[FLAT_TOP] = {FLAT_EMPTY_IDX, FLAT_EMPTY_IDX, FLAT_EMPTY_IDX,
+                                 FLAT_EMPTY_IDX, FLAT_EMPTY_IDX};  // 5 B
+    uint8_t top_shares[FLAT_TOP] = {};       // 5 B
+    uint8_t n_legal = 0;                     // 1 B: total legal moves
+    uint8_t n_stored = 0;                    // 1 B: min(n_legal, FLAT_K)
+    uint8_t pad_ = 0;                        // 1 B: explicit pad to 128 B
 
-    bool has_override() const noexcept { return top_moves[0] != 0; }
-    WDL nn_wdl() const noexcept { return WDL{float(nn_win), float(nn_draw), float(nn_loss)}; }
+    bool has_override() const noexcept { return top_idx[0] != FLAT_EMPTY_IDX; }
+    WDL nn_wdl() const noexcept {
+        const float w = float(nn_win);
+        const float l = float(nn_loss);
+        return WDL{w, std::max(0.0f, 1.0f - w - l), l};
+    }
+    float nn_mch_val() const noexcept { return float(nn_mch); }
+    float tail_mass() const noexcept {
+        if (n_legal <= n_stored) return 0.0f;
+        float kept = 0.0f;
+        for (int j = 0; j < n_stored; ++j) kept += float(slot_prior[j]);
+        return std::max(0.0f, 1.0f - kept);
+    }
 };
-static_assert(sizeof(FlatEntry) == 192, "FlatEntry layout");
+static_assert(sizeof(FlatEntry) == 128, "FlatEntry layout");
+static_assert(alignof(FlatEntry) == 64, "FlatEntry alignment");
 
 // Bookkeeping for 4 consecutive slots in one cache line. A bucket of `ways`
 // slots spans ways / 4 groups.
@@ -61,14 +84,15 @@ public:
     FlatCache(size_t capacity, int ways, bool two_choice);
 
     const FlatEntry* lookup(uint64_t key);
-    // moves / raw priors sorted by prior, descending; n_legal of them
-    void insert(uint64_t key, const WDL& nn, const uint16_t* moves,
-                const float* raw_priors, int n_legal);
+    // slot_idxs / raw_priors sorted by prior, descending; n_legal of them.
+    // slot_idxs[j] is the move's index (0..n_legal-1) in movegen order.
+    void insert(uint64_t key, const WDL& nn, float nn_mch_white, uint16_t move_sig,
+                const uint8_t* slot_idxs, const float* raw_priors, int n_legal);
     // The entry behind key, or null; no stats, no age touch.
     const FlatEntry* peek(uint64_t key) const;
-    // Sets the entry's top-k visited moves and shares, or clears the override
-    // when k is 0. Written only when n beats prior_n (clamped to u16).
-    BlendResult update_priors(uint64_t key, uint32_t n, const uint16_t* moves,
+    // Sets the entry's top-k visited move indexes (in movegen order) and shares,
+    // or clears the override when k is 0. Written only when n beats prior_n (clamped to u16).
+    BlendResult update_priors(uint64_t key, uint32_t n, const uint8_t* move_idxs,
                               const float* shares, int k);
     void clear();
 

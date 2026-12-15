@@ -90,7 +90,7 @@ static uint64_t splitmix(uint64_t& s) {
 
 // WDL (STM-POV) and logits that depend only on key and salt
 static void fake_nn(const std::vector<uint64_t>& keys, uint64_t salt) {
-    std::vector<std::tuple<uint64_t, WDL, std::vector<float>>> batch;
+    std::vector<std::tuple<uint64_t, WDL, std::vector<float>, float>> batch;
     batch.reserve(keys.size());
     for (uint64_t k : keys) {
         uint64_t s = k ^ (salt * 0xD1B54A32D192ED03ULL);
@@ -100,7 +100,7 @@ static void fake_nn(const std::vector<uint64_t>& keys, uint64_t salt) {
         const float l = 0.05f + 0.55f * static_cast<float>(splitmix(s) >> 40) / 16777216.0f;
         const float d = std::max(0.0f, 1.0f - w - l);
         const float t = w + d + l;
-        batch.emplace_back(k, WDL{w / t, d / t, l / t}, std::move(pol));
+        batch.emplace_back(k, WDL{w / t, d / t, l / t}, std::move(pol), 0.0f);
     }
     raw_policy_cache().bulk_insert(std::move(batch));
 }
@@ -235,10 +235,10 @@ static void dump(std::ostream& o, MCTSTree& t) {
     for (const auto& cd : t.root_child_details()) {
         if (cd.N == 0 && cd.n_done == 0) continue;
         std::snprintf(buf, sizeof buf, " %s N=%d nd=%d Q=%.9g Qe=%.9g Qema=%.9g w=%.9g d=%.9g "
-                      "l=%.9g p=%.9g rp=%.9g Qmm=%.9g lo=%d hi=%d ep=%d bN=%d fN=%d vs=%.9g\n",
+                      "l=%.9g p=%.9g rp=%.9g mch=%.9g lo=%d hi=%d ep=%d bN=%d vs=%.9g\n",
                       cd.uci.c_str(), cd.N, cd.n_done, cd.Q, cd.Q_eff, cd.Qema, cd.win, cd.draw,
-                      cd.loss, cd.prior, cd.raw_prior, cd.Qmm, cd.lo, cd.hi, cd.end_plies,
-                      cd.boosted_N, cd.forced_N, cd.visit_share);
+                      cd.loss, cd.prior, cd.raw_prior, cd.mch, cd.lo, cd.hi, cd.end_plies,
+                      cd.boosted_N, cd.visit_share);
         o << buf;
     }
     o << "pv";
@@ -269,7 +269,7 @@ static void dump(std::ostream& o, MCTSTree& t) {
 
 struct Cfg {
     const char* name;
-    bool sticky, reuse, qmm;
+    bool sticky, reuse;
     float fight_c = 0.0f;
 };
 
@@ -370,9 +370,9 @@ static int run(int argc, char** argv) {
         std::ofstream out(argv[3], std::ios::binary);
         const int reps = argc > 4 ? std::atoi(argv[4]) : 3;
         const int sims = argc > 5 ? std::atoi(argv[5]) : 600;
-        const Cfg cfgs[] = {{"plain", false, false, false}, {"sticky", true, false, true},
-                            {"reuse", false, true, false}, {"sticky_reuse", true, true, true},
-                            {"contempt", true, false, true, 0.3f}};
+        const Cfg cfgs[] = {{"plain", false, false}, {"sticky", true, false},
+                            {"reuse", false, true}, {"sticky_reuse", true, true},
+                            {"contempt", true, false, 0.3f}};
         Timers tm;
         for (int rep = 0; rep < reps; ++rep) {
             for (const Cfg& c : cfgs) {
@@ -381,8 +381,6 @@ static int run(int argc, char** argv) {
                 p.dirichlet_eps = 0.0f;
                 p.sharp_boost = 0.05f;
                 p.sticky_bounds = c.sticky;
-                p.tree_reuse = c.reuse;
-                p.qmm_force = c.qmm;
                 p.contempt_fight_c = c.fight_c;
                 clear_caches();
                 char tag[64];
@@ -406,7 +404,7 @@ static int run(int argc, char** argv) {
         p.sims_max = sims;
         p.dirichlet_eps = 0.0f;
         p.sharp_boost = 0.05f;
-        p.tree_reuse = reuse;
+        (void)reuse;
         std::printf("sizeof(MCTSNode)=%zu sizeof(Board)=%zu positions=%zu sims=%d reuse=%d "
                     "batch=%d\n", sizeof(MCTSNode), sizeof(backend::Board), npos, sims,
                     reuse ? 1 : 0, batch);

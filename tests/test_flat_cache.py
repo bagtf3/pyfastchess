@@ -5,7 +5,7 @@ import pyfastchess as pf
 
 from search_harness import BASE, run_search
 
-FLAT_K = 40
+FLAT_K = pf.FLAT_K
 # 218 legal moves
 BIG_FEN = "R6R/3Q4/1Q4Q1/4Q3/2Q4Q/Q4Q2/pp1Q4/kBNN1KB1 w - - 0 1"
 # 66 legal moves, 40 of them promotions
@@ -71,7 +71,7 @@ WDL = (0.3, 0.4, 0.3)
 
 
 def put(c, k):
-    c.insert(k, WDL, [1, 2], [0.6, 0.4])
+    c.insert(k, WDL, [0, 1], [0.6, 0.4])
 
 
 def test_evicts_oldest_and_a_hit_refreshes():
@@ -139,8 +139,8 @@ def test_top_k_slots_and_tail_mass():
     s = sum(raw)
     raw = [p / s for p in raw]
     k = key(0, 1, 7)
-    c.insert(k, WDL, list(range(1, n + 1)), raw)
+    c.insert(k, WDL, list(range(n)), raw)
     e = c.lookup(k)
     assert e["n_legal"] == n and len(e["slots"]) == FLAT_K
-    assert [m for m, _ in e["slots"]] == list(range(1, FLAT_K + 1))
+    assert [m for m, _ in e["slots"]] == list(range(FLAT_K))
     assert abs(e["tail_mass"] - sum(raw[FLAT_K:])) < 1e-3

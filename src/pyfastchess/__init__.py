@@ -31,6 +31,13 @@ priors_cache_clear = _core.priors_cache_clear
 priors_cache_override = _core.priors_cache_override
 priors_cache_set_override = _core.priors_cache_set_override
 FlatCache = _core.FlatCache
+FLAT_K = _core.FLAT_K
+FLAT_TOP = _core.FLAT_TOP
+FLAT_EMPTY_IDX = _core.FLAT_EMPTY_IDX
+SIZEOF_MCTS_NODE = _core.SIZEOF_MCTS_NODE
+SIZEOF_FLAT_ENTRY = _core.SIZEOF_FLAT_ENTRY
+SIZEOF_CHILD_ENTRY = _core.SIZEOF_CHILD_ENTRY
+SIZEOF_NODE_STATS = _core.SIZEOF_NODE_STATS
 
 # mate transposition table controls
 mate_tt_stats = _core.mate_tt_stats

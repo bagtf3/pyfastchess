@@ -116,13 +116,13 @@ struct CollectResults {
 //   Bounds and proof moves are tracked, and cached, either way.
 // scout: the mate scout (scout.hpp) is on when scout_plies > 0 (0 = off;
 //   mate_tt() still stores and loads sticky bounds when off). It runs once on
-//   a fresh leaf whose parent's |Q| is at least scout_gate (0 = every leaf;
-//   the root always qualifies), and skips positions already proven or
-//   disproved to scout_plies in mate_tt(). scout_nodes (0 = no cap),
-//   scout_plies and scout_time_us (0 = no cap) are the default ScoutLimits. A
-//   proof sets the leaf's bounds and its mate_tt() entry; with sticky_bounds
-//   the leaf is then exact and never reaches the network, without it the leaf
-//   is evaluated as usual and only the bounds are kept.
+//   a fresh leaf whose parent's |mch| is at least scout_mch_gate (default
+//   0.12; 0 = every leaf; the root always qualifies), and skips positions
+//   already proven or disproved to scout_plies in mate_tt(). scout_nodes
+//   (0 = no cap), scout_plies and scout_time_us (0 = no cap) are the default
+//   ScoutLimits. A proof sets the leaf's bounds and its mate_tt() entry; with
+//   sticky_bounds the leaf is then exact and never reaches the network,
+//   without it the leaf is evaluated as usual and only the bounds are kept.
 // cache_priors_start: S > 0 turns on the cache priors override (0 = off). A
 //   node checks in at S, 2S, 4S and, from S on, every 100 completed backups
 //   to 1000, every 200 to 2000 and every 400 after. An override written at n < 2S blends in at 0.25, below 4S at
@@ -131,8 +131,6 @@ struct CollectResults {
     X(float, c_puct,                   1.5f)                                \
     X(float, fpu_reduction,            0.1f)                                \
     X(float, pruning_factor,           1.2f)                                \
-    X(float, vscale,                   0.9f)                                \
-    X(float, vscale_gate_q,            0.9f)                                \
     X(float, prior_uniform_eps,        0.05f)                               \
     X(float, prior_clip_max,           0.65f)                               \
     X(int,   sims_max,                 800)                                 \
@@ -152,9 +150,6 @@ struct CollectResults {
     X(int,   sharp_hi,                 250)                                 \
     X(float, sharp_M,                  10.0f)                               \
     X(float, sharp_boost,              0.0f)                                \
-    X(bool,  qmm_force,                false)                               \
-    X(int,   qmm_gate,                 0)                                   \
-    X(int,   qmm_min_visits,           3)                                   \
     X(bool,  ctrl_enable,              false)                               \
     X(int,   ctrl_min_stop,            300)                                 \
     X(float, ctrl_s_thresh,            0.95f)                               \
@@ -162,7 +157,8 @@ struct CollectResults {
     X(int,   ctrl_agree_consec,        2)                                   \
     X(int,   ctrl_ext_max,             2)                                   \
     X(int,   ctrl_ext_rebuilds,        0)                                   \
-    X(int,   ctrl_rebuild_deadline,    800)                                     X(bool,  ctrl_rebuild_lock,        false)                               \
+    X(int,   ctrl_rebuild_deadline,    800)                                 \
+    X(bool,  ctrl_rebuild_lock,        false)                               \
     X(int,   ctrl_ext_sims,            2000)                                \
     X(float, ctrl_ext_d_max,           0.9f)                                \
     X(float, ctrl_ext_q0,              0.7f)                                \
@@ -172,7 +168,7 @@ struct CollectResults {
     X(bool,  ctrl_record,              false)                               \
     X(bool,  checkin_break,            false)                               \
     X(bool,  sticky_bounds,            false)                               \
-    X(float, scout_gate,               0.75f)                               \
+    X(float, scout_mch_gate,           0.12f)                               \
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)                                   \
@@ -212,11 +208,11 @@ struct ChildDetail {
     float win  = 0.0f;   // best child's normalised WDL (white-POV): p_win / N
     float draw = 0.0f;
     float loss = 0.0f;
+    float mch  = 0.0f;   // backed-up MCH mean (white-POV): M / n_done
+    float nn_mch = 0.0f; // raw NN leaf MCH (white-POV)
     float visit_share = 0.0f;
     int   last_visit = 0;
     int   boosted_N = 0;   // visits the sharp boost decided
-    float Qmm = 0.0f;      // minimax value (white-POV); the mean until Qmm is set
-    int   forced_N = 0;    // visits a Qmm new-best force decided
     int   n_done = 0;      // completed backups
     float Q_eff = 0.0f;    // Q after contempt (white-POV)
     int   lo = -1;         // proven bounds (white-POV) and plies to the end
@@ -229,7 +225,17 @@ struct PVItem {
     int   visits;  // child->N
     float P;       // parent's prior for this move
     float Q;       // child->Q (white-POV)
-    float Qmm;     // child's Qmm (white-POV), its mean until Qmm is set
+    float mch;     // child->mch_mean (white-POV)
+};
+
+// Root-child-only tracking state, stored on MCTSTree and indexed by
+// MCTSNode::root_slot (1..N) so interior nodes stay 128 B.
+struct RootChildStats {
+    float Qema = 0.0f;
+    float Qdelta_sign = 0.0f;
+    float visit_share = 0.025f;
+    int   last_visit = 0;
+    int   boosted_N = 0;
 };
 
 // Forward decl
@@ -254,10 +260,10 @@ using CheckInFeatures = std::array<float, NUM_CHECK_IN_FEATURES>;
 // reads a parent's children from one array. Single-threaded per tree. Only
 // the sums are stored; n_done, W, Q and the WDL means are derived.
 struct NodeStats {
-    float W_nt = 0.0f;     // sum of (win - loss) from network leaves
-    float W_t  = 0.0f;     // sum of (win - loss) from terminal or proven leaves
-    float D    = 0.0f;     // sum of draw probability
-    uint32_t N = 0;        // visits, including in-flight descents
+    float W_sum = 0.0f;    // sum of (win - loss), white-POV
+    float M_sum = 0.0f;    // sum of MCH in [-1, 1], white-POV (exact +/-1 on mate, 0 on draw)
+    float D     = 0.0f;    // sum of draw probability
+    uint32_t N  = 0;       // visits, including in-flight descents
     int16_t end_plies = 0; // proof length; plies to the game's end
     uint8_t not_done = 0;  // in-flight descents: visited, not yet backed up
     // sharp:2 (capture + check of the move into this position), lo:2 and hi:2
@@ -265,14 +271,18 @@ struct NodeStats {
     uint8_t flags = (0 << 2) | (2 << 4);
 
     int n_done() const noexcept { return static_cast<int>(N) - not_done; }
-    float W() const noexcept { return W_nt + W_t; }
+    float W() const noexcept { return W_sum; }
     float Q() const noexcept {
         const int n = n_done();
-        return n > 0 ? W() / static_cast<float>(n) : 0.0f;
+        return n > 0 ? W_sum / static_cast<float>(n) : 0.0f;
+    }
+    float mch_mean() const noexcept {
+        const int n = n_done();
+        return n > 0 ? M_sum / static_cast<float>(n) : 0.0f;
     }
     float p_draw() const noexcept { return D; }
-    float p_win() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D + W())); }
-    float p_loss() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D - W())); }
+    float p_win() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D + W_sum)); }
+    float p_loss() const noexcept { return std::max(0.0f, 0.5f * (static_cast<float>(n_done()) - D - W_sum)); }
 
     uint8_t sharp() const noexcept { return flags & 3; }
     void set_sharp(uint8_t v) noexcept { flags = static_cast<uint8_t>((flags & ~3) | (v & 3)); }
@@ -288,6 +298,10 @@ struct NodeStats {
         return l > 0 ? WDL{1.0f, 0.0f, 0.0f}
              : l < 0 ? WDL{0.0f, 0.0f, 1.0f} : WDL{0.0f, 1.0f, 0.0f};
     }
+    float proven_mch() const noexcept {
+        const int8_t l = lo();
+        return l > 0 ? 1.0f : l < 0 ? -1.0f : 0.0f;
+    }
 
     // Q with contempt applied: k is the tree's contempt_k(), times the draw
     // share. Computed when read, never stored. Terminals count: decisive ones
@@ -296,113 +310,25 @@ struct NodeStats {
     float q_eff(float k) const noexcept {
         const int n = n_done();
         if (n <= 0) return 0.0f;
-        const float w = W();
-        if (k == 0.0f) return w / static_cast<float>(n);
-        return (w - k * D) / static_cast<float>(n);
+        if (k == 0.0f) return W_sum / static_cast<float>(n);
+        return (W_sum - k * D) / static_cast<float>(n);
     }
 
-    // PUCT's value: network results scaled by vscale, terminal results at
-    // full strength, then contempt. Computed per selection, never stored.
-    float select_q(float vscale, float k) const noexcept {
+    // PUCT's value: Q + MCH (unscaled, max +/-2.0), then contempt.
+    // Computed per selection, never stored.
+    float select_q(float k) const noexcept {
         const int n = n_done();
         if (n <= 0) return 0.0f;
-        const float w = (vscale == 1.0f ? W() : vscale * W_nt + W_t);
-        if (k == 0.0f) return w / static_cast<float>(n);
-        return (w - k * D) / static_cast<float>(n);
+        const float wm = W_sum + M_sum;
+        if (k == 0.0f) return wm / static_cast<float>(n);
+        return (wm - k * D) / static_cast<float>(n);
     }
 };
 static_assert(sizeof(NodeStats) == 20, "NodeStats packing");
 
 struct TreePools;
 
-struct MCTSNode {
-
-    // tree links
-    MCTSNode* parent = nullptr;
-
-    // Move from parent->this as a packed 16-bit chess::Move. Root has NO_MOVE.
-    // Kept packed: it feeds makeMove directly and only becomes a string at the
-    // Python boundary, via uci_str().
-    uint16_t packed_from_parent = 0;
-    uint8_t hmc = 0;   // halfmove clock of this node's position
-    std::string uci_str() const {
-        return packed_from_parent ? backend::Board::uci_from_packed(packed_from_parent)
-                                  : std::string();
-    }
-
-    // This node's stats: its slot's in the parent's ordered_children, or the
-    // tree's root stats. Repointed whenever the parent's children move.
-    NodeStats* s = nullptr;
-    float q_eff(float k) const noexcept { return s->q_eff(k); }
-    float select_q(float vscale, float k) const noexcept { return s->select_q(vscale, k); }
-
-    float Qema  = 0.0f;       // EMA of Q
-    float Qdelta_sign = 0.0f; // sign of last few deltas
-
-    // Minimax value (white-POV). Reaches selection only through the qmm_
-    // search params.
-    // Qmm_second is an upper bound on the runner-up (stale-high is allowed).
-    float Qmm = 0.0f;
-    float Qmm_second = 0.0f;
-    uint16_t Qmm_best_packed = 0;   // owner child's packed move
-    bool Qmm_is_set = false;
-    int forced_N = 0;              // visits to this node a Qmm force decided
-
-
-    // visit share tracking
-    int last_visit = 0;
-    float visit_share = 0.025f;
-    int visit_share_span = 400;
-    float vs_alpha = 0.0f;
-    float vs_decay = 1.0f;
-
-    void update_visit_share(int current_visit, bool with_visit = true);
-
-    // +1.0 if side-to-move is white, -1.0 if side-to-move is black.
-    // Stored once to avoid recomputing on hot paths.
-    float stm_pov = 0.0f;
-    float get_stm_pov() const noexcept { return stm_pov; }
-
-    // state indicators
-    bool is_pending = false;
-    bool is_inflight = false;
-    bool  is_terminal = false;
-
-    // packed move of a proven win or loss: the shortest win, the longest loss
-    uint16_t proof_move = 0;
-    bool is_proven() const noexcept { return s->is_proven(); }
-    // Mixed hashes of the positions since the last irreversible move. With
-    // the exact halfmove clock it fixes every repetition and fifty-move
-    // outcome below this node, so bounds are shared only on a matching sig.
-    uint64_t window_sum = 0;
-    uint64_t proof_sig() const noexcept;
-    WDL proven_wdl() const noexcept { return s->proven_wdl(); }
-    // Tightens the bounds from the children, never loosening; true when they
-    // changed.
-    bool update_bounds() noexcept;
-    // Index of proof_move in ordered_children; -1 when there is none.
-    int proven_child() const noexcept;
-    bool scouted = false;   // the mate scout has run on this position
-
-    // Must-visit move as a packed chess::Move; 0 = none.
-    uint16_t must_visit_packed = 0;
-
-    // First writer wins.
-    void set_must_visit_packed(uint16_t packed) noexcept {
-        if (!must_visit_packed) must_visit_packed = packed;
-    }
-
-    // Consumes it: returns false and leaves 0 behind if there was nothing set.
-    bool take_must_visit_packed(uint16_t& out) noexcept {
-        out = must_visit_packed;
-        must_visit_packed = 0;
-        return out != 0;
-    }
-
-    // Qmm new-best force, a separate slot so the mate must-visit can always
-    // win. Newest leader replaces a pending one.
-    uint16_t qmm_force_packed = 0;
-
+struct alignas(64) MCTSNode {
     // --- Priors / children ---
     // Canonical child entry, 32 B: the child's stats, the move, its priors and
     // the child's body id; everything PUCT scans in one array.
@@ -428,13 +354,74 @@ struct MCTSNode {
         ChildEntry& operator[](size_t i) const noexcept { return p[i]; }
     };
 
-    // Authoritative, ordered list of children.
-    // - Entries may have body == 0 (lazy creation).
-    // - Order is significant: when priors are present, entries are sorted by prior
-    //   (descending). When priors are absent, expand_with_uniform_priors populates this
-    //   in the deterministic order returned by board.legal_moves().
-    Children ordered_children;
-    TreePools* pool = nullptr;   // the pools this node and its children live in
+    // === Cache line 0 (64 B): hot descent & backup fields ===
+    MCTSNode* parent = nullptr;           // 8 B (off 0)
+    NodeStats* s = nullptr;               // 8 B (off 8)
+    Children ordered_children;            // 16 B (off 16)
+    TreePools* pool = nullptr;            // 8 B (off 32)
+    uint64_t zobrist = 0;                 // 8 B (off 40)
+    uint16_t packed_from_parent = 0;      // 2 B (off 48)
+    uint16_t proof_move = 0;              // 2 B (off 50)
+    uint16_t must_visit_packed = 0;       // 2 B (off 52)
+    uint8_t root_slot = 0;                // 1 B (off 54): 0 = not root child; 1..N = index+1 in tree's root_child_stats_
+    uint8_t resort_stage = 0;             // 1 B (off 55): visit-resort thresholds crossed
+    bool stm_white = true;                // 1 B (off 56)
+    bool is_pending = false;              // 1 B (off 57)
+    bool is_inflight = false;             // 1 B (off 58)
+    bool is_terminal = false;             // 1 B (off 59)
+    bool scouted = false;                 // 1 B (off 60)
+    bool is_expanded = false;             // 1 B (off 61)
+    bool children_have_priors = false;    // 1 B (off 62)
+    bool sharp_tagged = false;            // 1 B (off 63)
+
+    // === Cache line 1 (64 B): cold / expansion / proof fields ===
+    uint64_t window_sum = 0;              // 8 B (off 64)
+    uint32_t queued_epoch = 0;            // 4 B (off 72)
+    f16 nn_win{};                         // 2 B (off 76): NN leaf win, white-POV
+    f16 nn_loss{};                        // 2 B (off 78): NN leaf loss, white-POV (draw = max(0, 1-w-l))
+    f16 nn_mch{};                         // 2 B (off 80): NN leaf MCH in [-1, 1], white-POV
+    uint8_t hmc = 0;                      // 1 B (off 82): halfmove clock
+    uint8_t cache_misses = 0;             // 1 B (off 83)
+
+    std::string uci_str() const {
+        return packed_from_parent ? backend::Board::uci_from_packed(packed_from_parent)
+                                  : std::string();
+    }
+
+    float q_eff(float k) const noexcept { return s->q_eff(k); }
+    float select_q(float k) const noexcept { return s->select_q(k); }
+    float get_stm_pov() const noexcept { return stm_white ? 1.0f : -1.0f; }
+
+    WDL nn_wdl() const noexcept {
+        const float w = float(nn_win);
+        const float l = float(nn_loss);
+        return WDL{w, std::max(0.0f, 1.0f - w - l), l};
+    }
+    float nn_mch_val() const noexcept { return float(nn_mch); }
+    void set_nn_wdl(const WDL& w) noexcept { nn_win = w.win; nn_loss = w.loss; }
+    void set_nn_mch(float m) noexcept { nn_mch = m; }
+
+    bool is_proven() const noexcept { return s->is_proven(); }
+    uint64_t proof_sig() const noexcept;
+    WDL proven_wdl() const noexcept { return s->proven_wdl(); }
+    float proven_mch() const noexcept { return s->proven_mch(); }
+    // Tightens the bounds from the children, never loosening; true when they
+    // changed.
+    bool update_bounds() noexcept;
+    // Index of proof_move in ordered_children; -1 when there is none.
+    int proven_child() const noexcept;
+
+    // First writer wins.
+    void set_must_visit_packed(uint16_t packed) noexcept {
+        if (!must_visit_packed) must_visit_packed = packed;
+    }
+
+    // Consumes it: returns false and leaves 0 behind if there was nothing set.
+    bool take_must_visit_packed(uint16_t& out) noexcept {
+        out = must_visit_packed;
+        must_visit_packed = 0;
+        return out != 0;
+    }
 
     // The child behind an entry; nullptr when not created.
     MCTSNode* kid(const ChildEntry& ce) const noexcept;
@@ -477,33 +464,20 @@ struct MCTSNode {
         return *reinterpret_cast<ChildEntry*>(s);
     }
 
-    // --- State ---
-    uint64_t zobrist = 0;   // computed lazily when the node is first selected
-
-    bool is_expanded = false;
-    bool children_have_priors = false;
-    uint8_t resort_stage = 0;   // how many visit-resort thresholds this node has crossed
-    bool sharp_tagged = false;  // ordered_children[].sharp has been filled in
-    WDL value{};             // NN leaf WDL (white-POV); set on expansion, never updated by backprop
-    int cache_misses = 0;
-    int boosted_N = 0;       // visits to this node that the parent's sharp boost decided
-    uint32_t queued_epoch = 0;
-
-
     // Constructors. b is this node's position; a child also takes its
-    // parent's position hash. A node without a parent keeps a copy of b.
+    // parent's position hash.
     MCTSNode(const backend::Board& b,
          MCTSNode* parent_ = nullptr,
          uint16_t packed_from_parent_ = 0,
-         int visit_share_span_ = 400,
          uint64_t parent_hash = 0);
 
     // Pick best child by PUCT; lazily instantiate if missing; return child ptr.
     // walk holds this node's position; a returned child's move is pushed on it.
-    // k is the tree's contempt_k(). pick_kind: 0=normal, 1=boosted, 2=forced.
-    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float vscale, float k,
+    // k is the tree's contempt_k(). root_stats is non-null iff this == root_.
+    MCTSNode* select_child_lazy_ptr(const SearchParams& p, float k,
                                     CollectCounts* cc, backend::Board& walk,
-                                    uint8_t* pick_kind = nullptr);
+                                    uint8_t* pick_kind = nullptr,
+                                    std::vector<RootChildStats>* root_stats = nullptr);
 
     // Fill ordered_children[].sharp from b, this node's position. Runs once
     // per node, the first time it enters the sharp window.
@@ -523,6 +497,8 @@ struct MCTSNode {
     }
 };
 
+static_assert(sizeof(MCTSNode) == 128, "MCTSNode must be 128 bytes (2 cache lines)");
+static_assert(alignof(MCTSNode) == 64, "MCTSNode must be 64-byte aligned");
 static_assert(std::is_trivially_destructible_v<MCTSNode>, "pool nodes are never destroyed");
 static_assert(offsetof(MCTSNode::ChildEntry, s) == 0, "entry_in_parent");
 
@@ -602,8 +578,6 @@ public:
     // the EMA alphas and the early-stop collection start.
     void apply_params(const SearchParams& p);
     const SearchParams& params() const { return params_; }
-    // the vscale selection uses right now: vscale, gated on root |Q|
-    float active_vscale() const;
 
     // Walk with PUCT+virtual loss to a leaf
     // and return the leaf. Stores the chosen path internally for apply_result().
@@ -612,11 +586,11 @@ public:
     // collects many leaves, stores in a pending queue, returns counts
     CollectResults collect_many_leaves(size_t n_new, size_t n_fastpath);
 
-    // Expand 'node' using PriorEntry vec and apply WDL (white POV).
+    // Expand 'node' using PriorEntry vec and apply WDL + MCH (white POV).
     void apply_result(
         MCTSNode* node,
         const std::vector<PriorEntry>& move_priors,
-        WDL wdl_white_pov, bool cache=true);
+        WDL wdl_white_pov, bool cache = true, float mch_white_pov = 0.0f);
     
     // Queue a leaf as pending
     uint64_t queue_pending(MCTSNode* n);
@@ -774,6 +748,7 @@ public:
 
     struct NNResult {
         float value = 0.0f;
+        float mch = 0.0f;
         WDL wdl{};
         std::vector<std::pair<std::string, float>> raw_priors;
         float mass_on_legal = -1.0f;  // -1 if unavailable (raw cache evicted)
@@ -791,9 +766,10 @@ private:
     void fresh_root(const backend::Board& b);
     SearchParams params_;
     std::vector<MCTSNode*> last_path_;
-    std::vector<uint8_t> last_path_kind_;   // parallel to last_path_: 0=normal, 1=boosted, 2=forced
+    std::vector<uint8_t> last_path_kind_;   // parallel to last_path_: 0=normal, 1=boosted
     backend::Board root_board_;   // the root's position
     NodeStats root_stats_;        // the root's stats (it has no parent entry)
+    std::vector<RootChildStats> root_child_stats_;  // indexed by child->root_slot - 1
     // The root's position plus the moves of the descent in progress; back at
     // the root between descents.
     backend::Board walk_;
@@ -827,9 +803,6 @@ private:
     void scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& board,
                     const ScoutLimits& lim, const MateTTEntry* tt_entry);
 
-    int qmm_gate_visits() const { return std::max(1, params_.qmm_gate); }
-    void on_qmm_new_best(MCTSNode* n);
-
     bool noise_added_ = false;
 
     // Contempt: decided once per search from the root's Q, then held fixed.
@@ -842,6 +815,14 @@ private:
     // EMA alpha / decay from the *_span params, set by apply_params
     float qema_a_ = 0.0f, qema_d_ = 1.0f;
     float qdelta_a_ = 0.0f, qdelta_d_ = 1.0f;
+    float vs_alpha_ = 0.0f, vs_decay_ = 1.0f;
+    void update_visit_share(RootChildStats& rs, int current_visit, bool with_visit = true) const noexcept;
+    RootChildStats& root_stats_of(const MCTSNode* n) noexcept {
+        return root_child_stats_[n->root_slot - 1];
+    }
+    const RootChildStats& root_stats_of(const MCTSNode* n) const noexcept {
+        return root_child_stats_[n->root_slot - 1];
+    }
 
     // Stop state (per-instance, reset each move by reset_early_stop --
     // called from Python's advance()/reset_for_new_move())
@@ -901,9 +882,9 @@ private:
     std::vector<int> ranked_children(const MCTSNode* node, int k) const;
     void snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const;
 
-    // Backprop WDL along path (white-POV). Updates p_win/p_draw/p_loss and recomputes Q.
+    // Backprop WDL + MCH along path (white-POV). Updates W_sum, M_sum, D.
     // Visit increments happen during selection-time; backprop DOES NOT modify N.
-    void back_up_along_path(MCTSNode* leaf, WDL wdl);
+    void back_up_along_path(MCTSNode* leaf, WDL wdl, float mch_white);
 
     // b is node's position
     void expand_with_uniform_priors(MCTSNode* node, const backend::Board& b);

@@ -39,8 +39,8 @@ def test_flat_cache_override_and_n_guard():
     assert c.lookup(7)["prior_n"] == 0 and c.lookup(7)["top"] == []
 
 
-TOP = 5   # FLAT_TOP
-ZERO_TOP = [(0, 0)] * TOP
+TOP = pf.FLAT_TOP
+ZERO_TOP = [(pf.FLAT_EMPTY_IDX, 0)] * TOP
 
 
 def test_top_hard_cleared():

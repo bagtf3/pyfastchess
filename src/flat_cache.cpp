@@ -82,8 +82,8 @@ const FlatEntry* FlatCache::lookup(uint64_t key) {
     return &entries_[s];
 }
 
-void FlatCache::insert(uint64_t key, const WDL& nn, const uint16_t* moves,
-                       const float* raw_priors, int n_legal) {
+void FlatCache::insert(uint64_t key, const WDL& nn, float nn_mch_white, uint16_t move_sig,
+                       const uint8_t* slot_idxs, const float* raw_priors, int n_legal) {
     if (key == 0) return;
     ptrdiff_t s = find_any(key);
     if (s < 0) {
@@ -112,20 +112,20 @@ void FlatCache::insert(uint64_t key, const WDL& nn, const uint16_t* moves,
     g.prior_n[s & 3] = 0;
 
     FlatEntry& e = entries_[s];
-    e.nn_win = nn.win; e.nn_draw = nn.draw; e.nn_loss = nn.loss;
+    e.nn_win = nn.win;
+    e.nn_loss = nn.loss;
+    e.nn_mch = nn_mch_white;
+    e.move_sig = move_sig;
     e.prior_n = 0;
-    std::fill(std::begin(e.top_moves), std::end(e.top_moves), uint16_t{0});
+    std::fill(std::begin(e.top_idx), std::end(e.top_idx), FLAT_EMPTY_IDX);
     std::fill(std::begin(e.top_shares), std::end(e.top_shares), uint8_t{0});
     e.n_legal = static_cast<uint8_t>(n_legal);
     const int k = std::min(n_legal, FLAT_K);
     e.n_stored = static_cast<uint8_t>(k);
-    float kept = 0.0f;
     for (int j = 0; j < k; ++j) {
-        e.slots[j].packed_move = moves[j];
-        e.slots[j].raw_prior = raw_priors[j];
-        kept += raw_priors[j];
+        e.slot_idx[j] = slot_idxs[j];
+        e.slot_prior[j] = raw_priors[j];
     }
-    e.tail_mass = n_legal > k ? std::max(0.0f, 1.0f - kept) : 0.0f;
     if (++inserts_ % tick_every_ == 0) ++clock_;
 }
 
@@ -135,7 +135,7 @@ const FlatEntry* FlatCache::peek(uint64_t key) const {
     return s < 0 ? nullptr : &entries_[s];
 }
 
-BlendResult FlatCache::update_priors(uint64_t key, uint32_t n, const uint16_t* moves,
+BlendResult FlatCache::update_priors(uint64_t key, uint32_t n, const uint8_t* move_idxs,
                                      const float* shares, int k) {
     if (key == 0) return BlendResult::MISS;
     const ptrdiff_t s = find_any(key);
@@ -150,7 +150,7 @@ BlendResult FlatCache::update_priors(uint64_t key, uint32_t n, const uint16_t* m
     k = std::min(k, FLAT_TOP);
     // floored, then clamped to [FLAT_SHARE_MIN, FLAT_SHARE_MAX]
     for (int j = 0; j < FLAT_TOP; ++j) {
-        e.top_moves[j] = j < k ? moves[j] : 0;
+        e.top_idx[j] = j < k ? move_idxs[j] : FLAT_EMPTY_IDX;
         e.top_shares[j] = j < k ? static_cast<uint8_t>(std::clamp(
             static_cast<int>(std::clamp(shares[j], 0.0f, 1.0f) * 255.0f),
             FLAT_SHARE_MIN, FLAT_SHARE_MAX)) : 0;

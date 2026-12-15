@@ -49,8 +49,13 @@ def run_search(fen, params, infer=hashed_infer, batch=8, max_iters=5000, tree=No
         got = res.count_new + res.count_cached + res.count_terminal
         keys_np, enc_np = forest.get_all_history_tokens()
         if len(keys_np):
-            policy, wdl = infer(keys_np, enc_np)
-            pf.raw_cache_bulk_insert_np(keys_np, wdl, policy)
+            res_nn = infer(keys_np, enc_np)
+            if len(res_nn) == 3:
+                policy, wdl, mch = res_nn
+                pf.raw_cache_bulk_insert_np(keys_np, wdl, policy, mch)
+            else:
+                policy, wdl = res_nn
+                pf.raw_cache_bulk_insert_np(keys_np, wdl, policy)
         if got == 0 and not tree.es_tripped and not len(keys_np):
             break
     forest.resolve_all_inflight()
@@ -66,12 +71,10 @@ def root_summary(tree):
 
 
 # the golden cases: (name, fen, params). No noise, so every run is identical.
-# vscale pinned to the settings the golden file was recorded with
 BASE = dict(c_puct=2.0, sims_max=1200, dirichlet_eps=0.0,
-            pruning_factor=1.2, fpu_reduction=0.2, vscale=1.0, vscale_gate_q=0.0)
+            pruning_factor=1.2, fpu_reduction=0.2)
 GOLDEN_CASES = [
     ("start_es_off", START_FEN, BASE),
     ("mid_es_off", MID_FEN, BASE),
-    ("mid_vscale09", MID_FEN, dict(BASE, vscale=0.9)),
     ("kpk_es_off", KPK_FEN, dict(BASE, sims_max=800)),
 ]
