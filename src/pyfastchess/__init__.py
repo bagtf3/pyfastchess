@@ -48,6 +48,11 @@ mate_scout = _core.mate_scout
 # misc helpers
 terminal_value_white_pov = _core.terminal_value_white_pov
 build_sometimes_legal_mask = _core.build_sometimes_legal_mask
+LEAF_XC0H = _core.LEAF_XC0H
+LEAF_XC0HA = _core.LEAF_XC0HA
+LEAF_XC0BPA = _core.LEAF_XC0BPA
+LEAF_NONE = _core.LEAF_NONE
+XC0BPA_WIDTH = _core.XC0BPA_WIDTH
 
 # search-controller root features
 BOARD_FEATURE_NAMES = _core.BOARD_FEATURE_NAMES
