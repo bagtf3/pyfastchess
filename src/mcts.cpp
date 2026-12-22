@@ -2282,6 +2282,7 @@ ScoutLimits MCTSTree::scout_limits() const {
     lim.nodes = params_.scout_nodes;
     lim.plies = params_.scout_plies;
     lim.time_us = params_.scout_time_us;
+    lim.finish_depth = params_.scout_finish_depth;
     return lim;
 }
 

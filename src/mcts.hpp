@@ -123,10 +123,11 @@ struct CollectResults {
 //   a fresh leaf whose parent's |mch| is at least scout_mch_gate (default
 //   0.12; 0 = every leaf; the root always qualifies), and skips positions
 //   already proven or disproved to scout_plies in mate_tt(). scout_nodes
-//   (0 = no cap), scout_plies and scout_time_us (0 = no cap) are the default
-//   ScoutLimits. A proof sets the leaf's bounds and its mate_tt() entry; with
-//   sticky_bounds the leaf is then exact and never reaches the network,
-//   without it the leaf is evaluated as usual and only the bounds are kept.
+//   (0 = no cap), scout_plies, scout_time_us (0 = no cap) and
+//   scout_finish_depth are the default ScoutLimits. A proof sets the leaf's
+//   bounds and its mate_tt() entry; with sticky_bounds the leaf is then
+//   exact and never reaches the network, without it the leaf is evaluated as
+//   usual and only the bounds are kept.
 // cache_priors_start: S > 0 turns on the cache priors override (0 = off). A
 //   node checks in at S, 2S, 4S and, from S on, every 100 completed backups
 //   to 1000, every 200 to 2000 and every 400 after. An override written at n < 2S blends in at 0.25, below 4S at
@@ -176,6 +177,7 @@ struct CollectResults {
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)                                   \
+    X(bool,  scout_finish_depth,       false)                               \
     X(int,   cache_priors_start,       0)
 
 struct SearchParams {

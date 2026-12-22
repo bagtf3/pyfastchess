@@ -1244,11 +1244,12 @@ PYBIND11_MODULE(_core, m) {
              "Inspect a MateTT entry by key (and optional proof_sig), or None.");
 
           m.def("mate_scout", [](const backend::Board& b, int nodes, int plies,
-                                 int time_us) {
+                                 int time_us, bool finish_depth) {
                ScoutLimits lim;
                lim.nodes = nodes;
                lim.plies = plies;
                lim.time_us = time_us;
+               lim.finish_depth = finish_depth;
                const ScoutResult r = mate_scout(b, lim);
                py::dict d;
                d["result"] = r.result;
@@ -1256,9 +1257,12 @@ PYBIND11_MODULE(_core, m) {
                d["move"] = r.move ? backend::Board::uci_from_packed(r.move) : std::string();
                d["nodes"] = r.nodes;
                d["timed_out"] = r.timed_out;
+               d["depth_done"] = r.depth_done;
+               d["finished"] = r.finished;
+               d["finish_nodes"] = r.finish_nodes;
                return d;
           }, py::arg("board"), py::arg("nodes") = 10000, py::arg("plies") = 5,
-             py::arg("time_us") = 0,
+             py::arg("time_us") = 0, py::arg("finish_depth") = false,
              "Mate scout on board (see scout.hpp). result is STM-POV: +1 mates "
              "in plies, -1 gets mated in plies, 0 no proof; move is the mating "
              "move or the longest defence.");

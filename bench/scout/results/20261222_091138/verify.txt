@@ -1,0 +1,4 @@
+verify walk=8 positions=208945 moves=6057144 checks=274080 leaves=483029 mates=2144 fifty_leaves=2 check_mismatch=0 mate_mismatch=0
+verify walk=40 positions=944071 moves=25652788 checks=1417587 leaves=2361662 mates=15136 fifty_leaves=2 check_mismatch=0 mate_mismatch=0
+verify walk=40 positions=943626 moves=25602879 checks=1412906 leaves=2356536 mates=14733 fifty_leaves=2 check_mismatch=0 mate_mismatch=0
+verify walk=8 positions=1068293 moves=30712729 checks=1322735 leaves=2391032 mates=10433 fifty_leaves=13 check_mismatch=0 mate_mismatch=0
