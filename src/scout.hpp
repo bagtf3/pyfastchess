@@ -10,18 +10,17 @@
 // attacker's last ply (left == 1) only checks are tried, the only moves that
 // can mate. Attacker moves are ordered: check+capture, check, capture, quiet.
 // Iterative deepening, one ply at a time, alternates the two directions (odd
-// depths: the side to move mates; even: it gets mated), so a proof is the
-// shortest mate either way. One node budget and one time limit cover the
-// whole call; a search that runs out of either emits only a proof it had
-// already completed. The clock is read every kClockEvery nodes. With
-// finish_depth, the depth under way when a limit is hit instead runs to its
-// end with no further node or clock checks, and no deeper depth starts.
+// depths: the side to move mates; even: it gets mated), or searches only one
+// direction when side != 0 (+1 = STM mates, -1 = STM gets mated). One node
+// budget and one time limit cover the whole call; a search that runs out of
+// either emits only a proof it had already completed. The clock is read every
+// kClockEvery nodes.
 struct ScoutLimits {
     int nodes = 0;          // positions pushed, over every depth and direction;
                             // 0 = no cap
     int plies = 0;          // max search depth in plies (0 = off)
     int time_us = 0;        // 0 = no time limit
-    bool finish_depth = false;
+    int side = 0;           // 0 = both, +1 = STM mates (odd d), -1 = STM mated (even d)
 };
 
 constexpr uint64_t kClockEvery = 32;
@@ -33,8 +32,6 @@ struct ScoutResult {
     uint16_t move = 0;      // packed: the mating move, or the longest defence
     uint64_t nodes = 0;
     bool timed_out = false;
-    bool finished = false;      // finish_depth ran the depth that hit a limit
-    uint64_t finish_nodes = 0;  // nodes searched after the limit was hit
 };
 
 class MateTT;

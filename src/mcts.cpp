@@ -2253,13 +2253,6 @@ double MCTSTree::bench_search_check_in_features(int reps) {
     return ns[reps / 2];
 }
 
-int MCTSTree::effective_mbs(int base, int start_cap) const {
-    const int root_n = root_ ? root_->visit_count() : 0;
-    float start = 0.5f * static_cast<float>(params_.sims_max);
-    if (start_cap > 0) start = std::min(start, static_cast<float>(start_cap));
-    return (root_n > start) ? 2 * base : base;
-}
-
 uint64_t MCTSTree::node_key(const backend::Board& b, int rep) const {
     return rep < 0 ? b.cache_key() : b.cache_key(rep);
 }
@@ -2282,7 +2275,6 @@ ScoutLimits MCTSTree::scout_limits() const {
     lim.nodes = params_.scout_nodes;
     lim.plies = params_.scout_plies;
     lim.time_us = params_.scout_time_us;
-    lim.finish_depth = params_.scout_finish_depth;
     return lim;
 }
 
@@ -2290,17 +2282,25 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
                           const ScoutLimits& lim, const MateTTEntry* tt_entry) {
     const SearchParams& p = params_;
     if (!p.scout_on_ || node->scouted || node->is_proven()) return;
+    const float pmch = node->parent ? node->parent->s->mch_mean() : 0.0f;
     if (node->parent && p.scout_mch_gate > 0.0f &&
-        std::fabs(node->parent->s->mch_mean()) < p.scout_mch_gate)
+        std::fabs(pmch) < p.scout_mch_gate)
         return;
     node->scouted = true;
 
-    const int plies = lim.plies;
+    ScoutLimits leaf_lim = lim;
+    if (node->parent && pmch != 0.0f) {
+        leaf_lim.side = ((pmch > 0.0f) == node->stm_white) ? 1 : -1;
+    }
+
+    const int plies = leaf_lim.plies;
     const int max_atk = (plies % 2 == 1) ? plies : (plies - 1);
     const int max_def = (plies % 2 == 0) ? plies : (plies - 1);
     if (tt_entry) {
-        const bool atk_covered = (max_atk < 1) || (tt_entry->no_atk_plies >= max_atk);
-        const bool def_covered = (max_def < 2) || (tt_entry->no_def_plies >= max_def);
+        const bool atk_covered =
+            (leaf_lim.side < 0) || (max_atk < 1) || (tt_entry->no_atk_plies >= max_atk);
+        const bool def_covered =
+            (leaf_lim.side > 0) || (max_def < 2) || (tt_entry->no_def_plies >= max_def);
         if (atk_covered && def_covered) {
             mate_tt().note_disproof_hit();
             return;
@@ -2308,7 +2308,7 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const ScoutResult r = mate_scout(board, lim, &mate_tt(), node->window_sum);
+    const ScoutResult r = mate_scout(board, leaf_lim, &mate_tt(), node->window_sum);
     ScoutStats& s = scout_stats_;
     s.us += std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - t0).count();

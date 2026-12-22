@@ -11,10 +11,13 @@
 //       node-capped scout, no clock: one line per call to <out>, for a diff
 //       between builds
 //   scout_bench perf <positions> <time_us> <nodes> <tt> <flush> [stride]
-//         [finish]
-//       timed scout calls, one summary line; finish = 1 sets finish_depth.
-//       finished: calls whose limit was hit and whose depth ran to its end;
-//       finish_proofs: proofs among them (each found during the finish-out)
+//         [side] [truth]
+//       timed scout calls, one summary line. side: 0 | 1 | -1 (ScoutLimits
+//       side for every call), truth | wrong (the sign of each position's
+//       result in <truth>, or its opposite), rand:<seed> (+1 or -1 at random).
+//       <truth> is a check output; with it the stats are also split by true
+//       class (p = STM mates, m = STM gets mated, z = no truth proof), and
+//       sign_bad / plies_bad count proofs whose sign or length differ from it
 //
 // tt: cold = MateTT cleared before every call; game = cleared at each new
 // game and kept across its positions (in game order).
@@ -203,31 +206,61 @@ static int run_check(const std::vector<Game>& games, const char* out, int nodes,
     return 0;
 }
 
+struct Truth {
+    int result = 0, plies = 0;
+};
+
+// (game, ply) -> the result and plies of a check output line
+static std::vector<std::vector<Truth>> load_truth(const char* path, size_t n_games) {
+    std::vector<std::vector<Truth>> t(n_games);
+    std::ifstream f(path);
+    int g, ply, result, plies;
+    std::string rest;
+    while (f >> g >> ply >> result >> plies && std::getline(f, rest)) {
+        if (t[g].size() <= static_cast<size_t>(ply)) t[g].resize(ply + 1);
+        t[g][ply] = {result, plies};
+    }
+    return t;
+}
+
+struct ClassStats {
+    long long calls = 0, proofs = 0, nodes = 0, depth = 0;
+    double us = 0.0;
+};
+
 static int run_perf(const std::vector<Game>& games, int time_us, int nodes,
-                    const char* tt, bool flush, int stride, bool finish) {
+                    const char* tt, bool flush, int stride, const std::string& side,
+                    const char* truth_path) {
     const bool cold = tt_cold(tt);
     ScoutLimits lim;
     lim.nodes = nodes;
     lim.plies = 32;
     lim.time_us = time_us;
-#ifdef BENCH_HAS_FINISH
-    lim.finish_depth = finish;
-#else
-    if (finish) {
-        std::fprintf(stderr, "this build has no finish_depth\n");
+    const bool by_truth = side == "truth" || side == "wrong";
+    uint64_t seed = side.rfind("rand:", 0) == 0
+                        ? std::strtoull(side.c_str() + 5, nullptr, 10) | 1
+                        : 0;
+    const int fixed = (side == "1") ? 1 : (side == "-1") ? -1 : 0;
+    if (by_truth && !truth_path) {
+        std::fprintf(stderr, "side %s needs a truth file\n", side.c_str());
         std::exit(2);
     }
-#endif
-    long long finished = 0, finish_nodes = 0, finish_proofs = 0;
-    double finished_us = 0.0, finished_max_us = 0.0;
+    const auto truth = truth_path ? load_truth(truth_path, games.size())
+                                  : std::vector<std::vector<Truth>>();
     std::vector<uint64_t> sweep(flush ? (32u << 20) / 8 : 0);
     std::vector<double> us;
+    ClassStats cls[3];  // p, m, z
     int last_game = -1;
     long long wins = 0, losses = 0, total_nodes = 0, depth = 0, mate_plies = 0;
-    long long timeouts = 0;
-    for_positions(games, stride, [&](int g, int, const backend::Board& b) {
+    long long timeouts = 0, sign_bad = 0, plies_bad = 0;
+    for_positions(games, stride, [&](int g, int ply, const backend::Board& b) {
         if (cold || g != last_game) mate_tt_clear();
         last_game = g;
+        Truth t;
+        if (!truth.empty() && static_cast<size_t>(ply) < truth[g].size()) t = truth[g][ply];
+        lim.side = by_truth ? (side == "truth" ? t.result : -t.result)
+                 : seed     ? ((splitmix(seed) & 1) ? 1 : -1)
+                            : fixed;
         for (size_t i = 0; i < sweep.size(); ++i) sweep[i] += i;
         const auto t0 = std::chrono::steady_clock::now();
         const ScoutResult r = mate_scout(b, lim);
@@ -239,15 +272,14 @@ static int run_perf(const std::vector<Game>& games, int time_us, int nodes,
         depth += r.depth_done;
         if (r.result) mate_plies += r.plies;
         timeouts += r.timed_out;
-#ifdef BENCH_HAS_FINISH
-        if (r.finished) {
-            ++finished;
-            finish_nodes += static_cast<long long>(r.finish_nodes);
-            finish_proofs += r.result != 0;
-            finished_us += us.back();
-            finished_max_us = std::max(finished_max_us, us.back());
-        }
-#endif
+        if (r.result && t.result && r.result != t.result) ++sign_bad;
+        if (r.result && r.result == t.result && r.plies != t.plies) ++plies_bad;
+        ClassStats& c = cls[t.result > 0 ? 0 : t.result < 0 ? 1 : 2];
+        ++c.calls;
+        c.proofs += r.result != 0;
+        c.nodes += static_cast<long long>(r.nodes);
+        c.depth += r.depth_done;
+        c.us += us.back();
     });
     double total = 0.0;
     for (double x : us) total += x;
@@ -256,20 +288,22 @@ static int run_perf(const std::vector<Game>& games, int time_us, int nodes,
     auto pct = [&](double q) { return s[static_cast<size_t>(q * (s.size() - 1))]; };
     const double n = static_cast<double>(us.size());
     std::printf("perf variant=%s clock_every=%llu time_us=%d nodes=%d tt=%s "
-                "flush=%d calls=%zu wins=%lld losses=%lld proofs=%lld "
+                "flush=%d side=%s calls=%zu wins=%lld losses=%lld proofs=%lld "
                 "mate_plies=%lld total_nodes=%lld total_us=%.0f nodes_per_us=%.4f "
                 "mean_us=%.3f p50_us=%.2f p99_us=%.2f max_us=%.1f "
-                "mean_depth=%.4f timeouts=%lld finish=%d finished=%lld "
-                "finish_nodes=%lld finish_proofs=%lld finished_mean_us=%.2f "
-                "finished_max_us=%.1f sweep=%llu\n",
-                BENCH_VARIANT,
-                static_cast<unsigned long long>(kClockEvery),
-                time_us, nodes, tt, flush ? 1 : 0, us.size(), wins, losses,
-                wins + losses, mate_plies, total_nodes, total,
+                "mean_depth=%.4f timeouts=%lld sign_bad=%lld plies_bad=%lld",
+                BENCH_VARIANT, static_cast<unsigned long long>(kClockEvery),
+                time_us, nodes, tt, flush ? 1 : 0, side.c_str(), us.size(), wins,
+                losses, wins + losses, mate_plies, total_nodes, total,
                 total_nodes / total, total / n, pct(0.5), pct(0.99), s.back(),
-                depth / n, timeouts, finish ? 1 : 0, finished, finish_nodes,
-                finish_proofs, finished ? finished_us / finished : 0.0,
-                finished_max_us, static_cast<unsigned long long>(sweep.empty() ? 0 : sweep[1]));
+                depth / n, timeouts, sign_bad, plies_bad);
+    const char* tag[3] = {"p", "m", "z"};
+    for (int i = 0; i < 3; ++i)
+        std::printf(" %s_calls=%lld %s_proofs=%lld %s_us=%.0f %s_nodes=%lld %s_depth=%lld",
+                    tag[i], cls[i].calls, tag[i], cls[i].proofs, tag[i], cls[i].us,
+                    tag[i], cls[i].nodes, tag[i], cls[i].depth);
+    std::printf(" sweep=%llu\n",
+                static_cast<unsigned long long>(sweep.empty() ? 0 : sweep[1]));
     return 0;
 }
 
@@ -291,7 +325,7 @@ int main(int argc, char** argv) {
     if (mode == "perf" && argc >= 7)
         return run_perf(games, std::atoi(argv[3]), std::atoi(argv[4]), argv[5],
                         std::atoi(argv[6]) != 0, argc > 7 ? std::atoi(argv[7]) : 1,
-                        argc > 8 && std::atoi(argv[8]) != 0);
+                        argc > 8 ? argv[8] : "0", argc > 9 ? argv[9] : nullptr);
     std::fprintf(stderr, "bad arguments\n");
     return 2;
 }

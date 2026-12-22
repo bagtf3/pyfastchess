@@ -18,8 +18,6 @@ struct Scout {
     bool timed = false;
     std::chrono::steady_clock::time_point deadline;
     bool out = false;        // budget spent: every answer since is "no proof"
-    bool finishing = false;  // finish_depth: a limit was hit at limit_nodes
-    uint64_t limit_nodes = 0;
     uint16_t mate_move = 0;  // the attacker's first move in a proof
     uint16_t longest = 0;    // the root defender's move with the longest mate
 
@@ -27,16 +25,11 @@ struct Scout {
         : b(board), lim(l), tt(t), window_sum(ws) {}
 
     bool push(const chess::Move m, uint64_t& prev_ws) {
-        if (!finishing &&
-            (nodes >= budget ||
-             (timed && nodes && (nodes & (kClockEvery - 1)) == 0 &&
-              std::chrono::steady_clock::now() >= deadline))) {
-            if (!lim.finish_depth) {
-                out = true;
-                return false;
-            }
-            finishing = true;
-            limit_nodes = nodes;
+        if (nodes >= budget ||
+            (timed && nodes && (nodes & (kClockEvery - 1)) == 0 &&
+             std::chrono::steady_clock::now() >= deadline)) {
+            out = true;
+            return false;
         }
         ++nodes;
         prev_ws = window_sum;
@@ -215,7 +208,9 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     s.budget = lim.nodes > 0 ? static_cast<uint64_t>(lim.nodes) : UINT64_MAX;
     s.timed = lim.time_us > 0;
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
-    for (int d = 1; d <= lim.plies && !s.out; ++d) {
+    const int d_start = (lim.side < 0) ? 2 : 1;
+    const int d_step = (lim.side != 0) ? 2 : 1;
+    for (int d = d_start; d <= lim.plies && !s.out; d += d_step) {
         const int len = d % 2 ? s.attack(0, d) : s.defend(0, d);
         if (!s.out) r.depth_done = d;
         if (len != kNone) {
@@ -224,11 +219,8 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
             r.move = d % 2 ? s.mate_move : s.longest;
             break;
         }
-        if (s.finishing) break;
     }
     r.nodes = s.nodes;
     r.timed_out = s.out && s.nodes < s.budget;
-    r.finished = s.finishing;
-    if (s.finishing) r.finish_nodes = s.nodes - s.limit_nodes;
     return r;
 }

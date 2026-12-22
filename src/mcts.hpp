@@ -123,8 +123,9 @@ struct CollectResults {
 //   a fresh leaf whose parent's |mch| is at least scout_mch_gate (default
 //   0.12; 0 = every leaf; the root always qualifies), and skips positions
 //   already proven or disproved to scout_plies in mate_tt(). scout_nodes
-//   (0 = no cap), scout_plies, scout_time_us (0 = no cap) and
-//   scout_finish_depth are the default ScoutLimits. A proof sets the leaf's
+//   (0 = no cap), scout_plies, and scout_time_us (0 = no cap) are the default
+//   ScoutLimits. On non-root leaves with nonzero parent mch_mean, the search
+//   is one-sided toward sign(mch) in STM-POV (+1 STM mates, -1 STM gets mated).
 //   bounds and its mate_tt() entry; with sticky_bounds the leaf is then
 //   exact and never reaches the network, without it the leaf is evaluated as
 //   usual and only the bounds are kept.
@@ -177,7 +178,6 @@ struct CollectResults {
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
     X(int,   scout_time_us,            0)                                   \
-    X(bool,  scout_finish_depth,       false)                               \
     X(int,   cache_priors_start,       0)
 
 struct SearchParams {
@@ -664,10 +664,6 @@ public:
     std::vector<std::pair<std::string, int>> root_child_visits() const;
     std::pair<float,int> depth_stats() const;
     std::vector<PVItem> principal_variation(int max_len = 24, const std::string& start_move = "") const;
-
-    // base up to min(start_cap, sims_max / 2), 2 * base past it;
-    // start_cap <= 0 means no cap
-    int effective_mbs(int base, int start_cap = 0) const;
 
     // Cache key for b: zobrist salted by repetition count and halfmove bucket
     // (Board::cache_key), so a repeated position gets its own NN eval instead
