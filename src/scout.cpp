@@ -210,6 +210,7 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
     for (int d = 1; d <= lim.plies && !s.out; ++d) {
         const int len = d % 2 ? s.attack(0, d) : s.defend(0, d);
+        if (!s.out) r.depth_done = d;
         if (len != kNone) {
             r.result = d % 2 ? 1 : -1;
             r.plies = len;

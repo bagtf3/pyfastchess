@@ -63,6 +63,10 @@ struct CollectResults {
     uint64_t total_scout = 0;         // mate scout calls
     uint64_t total_scout_found = 0;   // of those, proofs (wins + losses)
     uint64_t total_scout_us = 0;      // their summed run time
+    uint64_t total_scout_nodes = 0;   // summed nodes searched
+    uint64_t total_scout_depth = 0;   // summed completed search depth (plies)
+    uint64_t total_scout_hit_ply = 0; // summed mate plies on proofs
+    int max_scout_hit_ply = 0;        // deepest mate proof in this batch
 };
 
 // Every search parameter, as (type, name, default). Expanded into the
@@ -674,6 +678,8 @@ public:
     // Mate scout cost and results over this tree's life.
     struct ScoutStats {
         uint64_t calls = 0, nodes = 0, wins = 0, losses = 0;
+        uint64_t depth_sum = 0, hit_ply_sum = 0;
+        int max_hit_ply = 0;
         double us = 0.0;
     };
     const ScoutStats& scout_stats() const { return scout_stats_; }
@@ -790,6 +796,7 @@ private:
     std::array<uint32_t, kSharpDepths> sharp_by_depth_{};
 
     ScoutStats scout_stats_;
+    int batch_scout_max_ply_ = 0;
 
     uint64_t cache_priors_checks_ = 0;
     uint64_t cache_priors_writes_ = 0;

@@ -865,6 +865,9 @@ PYBIND11_MODULE(_core, m) {
                d["nodes"] = s.nodes;
                d["wins"] = s.wins;
                d["losses"] = s.losses;
+               d["depth_sum"] = s.depth_sum;
+               d["hit_ply_sum"] = s.hit_ply_sum;
+               d["max_hit_ply"] = s.max_hit_ply;
                d["ms"] = s.us / 1000.0;
                return d;
           }, "Mate scout calls, nodes, proofs (wins / losses, STM-POV at the "
@@ -960,7 +963,11 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("total_sharp", &CollectResults::total_sharp)
           .def_readonly("total_scout", &CollectResults::total_scout)
           .def_readonly("total_scout_found", &CollectResults::total_scout_found)
-          .def_readonly("total_scout_us", &CollectResults::total_scout_us);
+          .def_readonly("total_scout_us", &CollectResults::total_scout_us)
+          .def_readonly("total_scout_nodes", &CollectResults::total_scout_nodes)
+          .def_readonly("total_scout_depth", &CollectResults::total_scout_depth)
+          .def_readonly("total_scout_hit_ply", &CollectResults::total_scout_hit_ply)
+          .def_readonly("max_scout_hit_ply", &CollectResults::max_scout_hit_ply);
 
 
      py::class_<MCTSForest>(m, "MCTSForest")

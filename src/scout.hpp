@@ -26,6 +26,7 @@ constexpr uint64_t kClockEvery = 32;
 struct ScoutResult {
     int result = 0;         // side-to-move POV: +1 mates, -1 gets mated, 0 none
     int plies = 0;          // plies to mate when result != 0
+    int depth_done = 0;     // highest iterative-deepening ply completed
     uint16_t move = 0;      // packed: the mating move, or the longest defence
     uint64_t nodes = 0;
     bool timed_out = false;

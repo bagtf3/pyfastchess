@@ -820,6 +820,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
     uint64_t total_depth = 0;
     uint64_t total_sharp = 0;
     const ScoutStats scout0 = scout_stats_;
+    batch_scout_max_ply_ = 0;
 
     size_t attempts = 0;
     const size_t descent_cap = params_.descent_cap_on_
@@ -914,6 +915,10 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
     res.total_scout_us = static_cast<uint64_t>(scout_stats_.us - scout0.us);
     res.total_scout_found = scout_stats_.wins + scout_stats_.losses -
                             scout0.wins - scout0.losses;
+    res.total_scout_nodes = scout_stats_.nodes - scout0.nodes;
+    res.total_scout_depth = scout_stats_.depth_sum - scout0.depth_sum;
+    res.total_scout_hit_ply = scout_stats_.hit_ply_sum - scout0.hit_ply_sum;
+    res.max_scout_hit_ply = batch_scout_max_ply_;
 
     return res;
 }
@@ -2308,8 +2313,12 @@ void MCTSTree::scout_leaf(MCTSNode* node, uint64_t key, const backend::Board& bo
         std::chrono::steady_clock::now() - t0).count();
     ++s.calls;
     s.nodes += r.nodes;
+    s.depth_sum += static_cast<uint64_t>(r.depth_done);
     if (!r.result) return;
     ++(r.result > 0 ? s.wins : s.losses);
+    s.hit_ply_sum += static_cast<uint64_t>(r.plies);
+    if (r.plies > s.max_hit_ply) s.max_hit_ply = r.plies;
+    if (r.plies > batch_scout_max_ply_) batch_scout_max_ply_ = r.plies;
 
     const int8_t v = static_cast<int8_t>((r.result > 0) == node->stm_white ? 1 : -1);
     node->s->set_bounds(v, v);
