@@ -1,4 +1,8 @@
-"""Mate scout A/B bench: build, equivalence check, interleaved timing.
+"""Reruns the recorded results: the variants use the SCOUT_REF_LEAF,
+SCOUT_REF_CHECK and SCOUT_CLOCK_EVERY flags, which exist only at commit
+4e5c66d (git checkout 4e5c66d -- src bench), not in later sources.
+
+Mate scout A/B bench: build, equivalence check, interleaved timing.
 
     python bench/scout/run_bench.py [--reps N] [--base SHA] [--skip-build]
 

@@ -92,16 +92,10 @@ struct Scout {
         // Move ordering: check+capture, check, capture, everything else.
         // On the last ply (left == 1) only checks can mate.
         const chess::Board& rb = b.raw_board();
-#ifndef SCOUT_REF_CHECK
         const CheckInfo ci(rb);
-#endif
         chess::Movelist check_cap, checks, captures, quiet;
         for (const chess::Move m : tom.moves) {
-#ifdef SCOUT_REF_CHECK
-            const bool chk = rb.givesCheck(m) != chess::CheckType::NO_CHECK;
-#else
             const bool chk = ci.gives_check(rb, m);
-#endif
             if (chk) {
                 if (rb.isCapture(m) || m.typeOf() == chess::Move::PROMOTION)
                     check_cap.add(m);
@@ -142,13 +136,7 @@ struct Scout {
     int defend(int ply, int left) {
         if (left < 2) {
             // Leaf checkmate test (left == 0): never probe or store in TT.
-#ifdef SCOUT_REF_LEAF
-            const backend::TerminalOrMoves tom = b.terminal_or_legal_moves();
-            // a nonzero terminal is always the side to move mated
-            return tom.terminal_value && *tom.terminal_value != 0.0f ? 0 : kNone;
-#else
             return is_checkmated(b.raw_board()) ? 0 : kNone;
-#endif
         }
 
         // Attacker is the opponent of the side to move.

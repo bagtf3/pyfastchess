@@ -1,4 +1,8 @@
-"""Round 2: clock every 32 vs 64, and finish_depth, at live settings.
+"""Reruns the recorded results: the variants use the SCOUT_REF_LEAF,
+SCOUT_REF_CHECK and SCOUT_CLOCK_EVERY flags, which exist only at commit
+4e5c66d (git checkout 4e5c66d -- src bench), not in later sources.
+
+Round 2: clock every 32 vs 64, and finish_depth, at live settings.
 
     python bench/scout/run_round2.py [--reps N] [--iso US] [--seed S]
 

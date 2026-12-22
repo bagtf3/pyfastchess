@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Reruns the recorded results: the variants use the SCOUT_REF_LEAF,
+# SCOUT_REF_CHECK and SCOUT_CLOCK_EVERY flags, which exist only at commit
+# 4e5c66d (git checkout 4e5c66d -- src bench), not in later sources.
 # Equal-time check for the clock interval: the fast build (clock every 32)
 # given the time budget that the coarser clocks actually spend per call at
 # 60 us (their measured mean_us), on both sets, plus the verify receipts.

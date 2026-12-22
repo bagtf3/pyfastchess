@@ -24,10 +24,7 @@ struct ScoutLimits {
     bool finish_depth = false;
 };
 
-#ifndef SCOUT_CLOCK_EVERY
-#define SCOUT_CLOCK_EVERY 32
-#endif
-constexpr uint64_t kClockEvery = SCOUT_CLOCK_EVERY;
+constexpr uint64_t kClockEvery = 32;
 
 struct ScoutResult {
     int result = 0;         // side-to-move POV: +1 mates, -1 gets mated, 0 none

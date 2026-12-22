@@ -37,17 +37,6 @@
 #include "scout.hpp"
 #include "singleton_registry.hpp"
 
-// leaf/check name the toggles of a working-tree build; trust variant for base
-#ifdef SCOUT_REF_LEAF
-static const char* kLeaf = "ref";
-#else
-static const char* kLeaf = "fast";
-#endif
-#ifdef SCOUT_REF_CHECK
-static const char* kCheck = "ref";
-#else
-static const char* kCheck = "fast";
-#endif
 
 struct Game {
     std::string fen;
@@ -207,9 +196,9 @@ static int run_check(const std::vector<Game>& games, const char* out, int nodes,
         total_nodes += static_cast<long long>(r.nodes);
     });
     std::fclose(f);
-    std::printf("check variant=%s leaf=%s check=%s nodes=%d tt=%s calls=%lld proofs=%lld "
+    std::printf("check variant=%s nodes=%d tt=%s calls=%lld proofs=%lld "
                 "total_nodes=%lld hash=%016llx\n",
-                BENCH_VARIANT, kLeaf, kCheck, nodes, tt, calls, proofs, total_nodes,
+                BENCH_VARIANT, nodes, tt, calls, proofs, total_nodes,
                 static_cast<unsigned long long>(h));
     return 0;
 }
@@ -266,14 +255,14 @@ static int run_perf(const std::vector<Game>& games, int time_us, int nodes,
     std::sort(s.begin(), s.end());
     auto pct = [&](double q) { return s[static_cast<size_t>(q * (s.size() - 1))]; };
     const double n = static_cast<double>(us.size());
-    std::printf("perf variant=%s leaf=%s check=%s clock_every=%llu time_us=%d nodes=%d tt=%s "
+    std::printf("perf variant=%s clock_every=%llu time_us=%d nodes=%d tt=%s "
                 "flush=%d calls=%zu wins=%lld losses=%lld proofs=%lld "
                 "mate_plies=%lld total_nodes=%lld total_us=%.0f nodes_per_us=%.4f "
                 "mean_us=%.3f p50_us=%.2f p99_us=%.2f max_us=%.1f "
                 "mean_depth=%.4f timeouts=%lld finish=%d finished=%lld "
                 "finish_nodes=%lld finish_proofs=%lld finished_mean_us=%.2f "
                 "finished_max_us=%.1f sweep=%llu\n",
-                BENCH_VARIANT, kLeaf, kCheck,
+                BENCH_VARIANT,
                 static_cast<unsigned long long>(kClockEvery),
                 time_us, nodes, tt, flush ? 1 : 0, us.size(), wins, losses,
                 wins + losses, mate_plies, total_nodes, total,
