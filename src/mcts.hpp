@@ -174,6 +174,7 @@ struct CollectResults {
     X(bool,  ctrl_record,              false)                               \
     X(bool,  checkin_break,            false)                               \
     X(bool,  sticky_bounds,            false)                               \
+    X(float, mch_lambda,               1.0f)                                \
     X(float, scout_mch_gate,           0.12f)                               \
     X(int,   scout_nodes,              0)                                   \
     X(int,   scout_plies,              0)                                   \
@@ -320,12 +321,12 @@ struct NodeStats {
         return (W_sum - k * D) / static_cast<float>(n);
     }
 
-    // PUCT's value: Q + MCH (unscaled, max +/-2.0), then contempt.
+    // PUCT's value: Q + mch_lambda * MCH, then contempt.
     // Computed per selection, never stored.
-    float select_q(float k) const noexcept {
+    float select_q(float k, float mch_lambda = 1.0f) const noexcept {
         const int n = n_done();
         if (n <= 0) return 0.0f;
-        const float wm = W_sum + M_sum;
+        const float wm = (mch_lambda == 0.0f) ? W_sum : (W_sum + mch_lambda * M_sum);
         if (k == 0.0f) return wm / static_cast<float>(n);
         return (wm - k * D) / static_cast<float>(n);
     }
@@ -395,7 +396,9 @@ struct alignas(64) MCTSNode {
     }
 
     float q_eff(float k) const noexcept { return s->q_eff(k); }
-    float select_q(float k) const noexcept { return s->select_q(k); }
+    float select_q(float k, float mch_lambda = 1.0f) const noexcept {
+        return s->select_q(k, mch_lambda);
+    }
     float get_stm_pov() const noexcept { return stm_white ? 1.0f : -1.0f; }
 
     WDL nn_wdl() const noexcept {
@@ -575,6 +578,16 @@ struct WalkUndo {
 };
 
 // Single-threaded: every caller holds the GIL, so there are no locks.
+struct ProvenPVStep {
+    std::string uci;
+    bool attacker = false;
+    std::vector<std::pair<std::string, int>> co_mates;
+};
+
+std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_pov,
+                                            uint16_t first_move = 0,
+                                            int rem_est = 32, int max_plies = 64);
+
 class MCTSTree {
 public:
     MCTSTree(const backend::Board& root_board,
@@ -664,6 +677,7 @@ public:
     std::vector<std::pair<std::string, int>> root_child_visits() const;
     std::pair<float,int> depth_stats() const;
     std::vector<PVItem> principal_variation(int max_len = 24, const std::string& start_move = "") const;
+    std::vector<ProvenPVStep> proven_pv(int max_plies = 64) const;
 
     // Cache key for b: zobrist salted by repetition count and halfmove bucket
     // (Board::cache_key), so a repeated position gets its own NN eval instead

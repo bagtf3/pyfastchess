@@ -115,13 +115,19 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float k,
         if (pc >= 0) return get_or_create_child(ordered_children[pc]);
     }
 
+    const float pov_sign = this->get_stm_pov();
+
     // forced visit if we found a mate. no PUCT.
     uint16_t forced_packed = 0;
     if (take_must_visit_packed(forced_packed)) {
-        ++cc->count_must_visit;
         for (size_t i = 0; i < n_child; ++i) {
             ChildEntry& ce = ordered_children[i];
             if (ce.packed_move != forced_packed) continue;
+            if (p.sticky_bounds && ce.s.is_proven() &&
+                ce.s.lo() * pov_sign < 0.0f) {
+                break;  // child became proven-lost; skip without forcing
+            }
+            ++cc->count_must_visit;
             return get_or_create_child(ce);
         }
     }
@@ -133,8 +139,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float k,
     
     const float parentN = static_cast<float>(parent_vis);
     const float u_scale = p.c_puct * std::sqrt(parentN);
-    const float pov_sign = this->get_stm_pov();
-    const float parent_q = pov_sign * this->select_q(k);
+    const float parent_q = pov_sign * this->select_q(k, p.mch_lambda);
 
     const bool sharp_on = p.sharp_on_ &&
                           parent_vis >= p.sharp_lo && parent_vis <= p.sharp_hi;
@@ -216,7 +221,7 @@ MCTSNode* MCTSNode::select_child_lazy_ptr(const SearchParams& p, float k,
         ++cc->count_puct;
 
         const float prior = ce.prior;
-        const float q = (cs.n_done() > 0) ? (pov_sign * cs.select_q(k))
+        const float q = (cs.n_done() > 0) ? (pov_sign * cs.select_q(k, p.mch_lambda))
             : (parent_q - p.fpu_reduction);
         const float u = u_scale * prior / (1.0f + n);
         float score = q + u;
@@ -537,6 +542,7 @@ void MCTSTree::apply_params(const SearchParams& p) {
 
     params_ = p;
     SearchParams& q = params_;
+    q.mch_lambda = clampf(q.mch_lambda, 0.0f, 1.0f);
     if (q.ctrl_enable) {
         // the stop-or-extend call happens at a check-in, so sims_max is a
         // whole number of them, and never under the earliest stop
@@ -705,11 +711,30 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         node->zobrist = key;
     }
 
+    // Below root with sticky_bounds, check MateTT before FlatCache so an
+    // already-proven node never wastes TreePools child slots.
+    const MateTTEntry* tte_pre = nullptr;
+    if (sticky && node != start) {
+        tte_pre = load_bounds(node, key);
+        if (node->is_proven()) {
+            const WDL pw = node->proven_wdl();
+            const float pm = node->proven_mch();
+            if (node->root_slot > 0) {
+                node->set_nn_wdl(pw);
+                node->set_nn_mch(pm);
+                root_stats_of(node).Qema = pw.win - pw.loss;
+            }
+            cc.tag = CollectTag::TERMINAL;
+            back_up_along_path(node, pw, pm);
+            return cc;
+        }
+    }
+
     // Try priors cache fast-path; an entry that does not match this
     // position's legal moves is treated as a miss
     const FlatEntry* pe = priors_cache().lookup(key);
     if (pe && expand_from_cache(node, *pe, tom.moves, key)) {
-        const MateTTEntry* tte = load_bounds(node, key);
+        const MateTTEntry* tte = tte_pre ? tte_pre : load_bounds(node, key);
         scout_leaf(node, key, walk_, scout_limits(), tte);
 
         if (node == root_ && params_.noise_on_ && !noise_added_) {
@@ -723,11 +748,11 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
         const float nn_mch = pe->nn_mch_val();
         node->set_nn_wdl(nn_wdl);
         node->set_nn_mch(nn_mch);
-        if (node->root_slot > 0) root_stats_of(node).Qema = nn_wdl.win - nn_wdl.loss;
         const bool proven_override = sticky && node->is_proven();
-        back_up_along_path(node,
-                           proven_override ? node->proven_wdl() : nn_wdl,
-                           proven_override ? node->proven_mch() : nn_mch);
+        const WDL bu_wdl = proven_override ? node->proven_wdl() : nn_wdl;
+        const float bu_mch = proven_override ? node->proven_mch() : nn_mch;
+        if (node->root_slot > 0) root_stats_of(node).Qema = bu_wdl.win - bu_wdl.loss;
+        back_up_along_path(node, bu_wdl, bu_mch);
 
         cc.tag = CollectTag::CACHED;
         return cc;
@@ -735,14 +760,21 @@ CollectCounts MCTSTree::descend_and_resolve(MCTSNode* start) {
 
     // if here we need to expand. reuse the movelist from the terminal check.
     expand_with_uniform_priors(node, walk_, tom.moves);
-    const MateTTEntry* tte = load_bounds(node, key);
+    const MateTTEntry* tte = tte_pre ? tte_pre : load_bounds(node, key);
     scout_leaf(node, key, walk_, scout_limits(), tte);
 
     // with sticky_bounds a proven leaf below the root is exact:
     // it backs up like a terminal and skips the network
     if (sticky && node != start && node->is_proven()) {
+        const WDL pw = node->proven_wdl();
+        const float pm = node->proven_mch();
+        if (node->root_slot > 0) {
+            node->set_nn_wdl(pw);
+            node->set_nn_mch(pm);
+            root_stats_of(node).Qema = pw.win - pw.loss;
+        }
         cc.tag = CollectTag::TERMINAL;
-        back_up_along_path(node, node->proven_wdl(), node->proven_mch());
+        back_up_along_path(node, pw, pm);
         return cc;
     }
 
@@ -854,10 +886,61 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
 
         if (!node) break;
 
+        // Once root is mate-proven (win or loss), stop as soon as proof_move
+        // leads in visits (takes <1ms of 1-ply TERMINAL hits if discovered late),
+        // keeping best(), details[0], and raw_visits in sync.
+        const int proven_pc = (params_.sticky_bounds && root_->is_proven())
+            ? root_->proven_child() : -1;
+        if (proven_pc >= 0) {
+            const auto& kids = root_->ordered_children;
+            const int pc_n = static_cast<int>(kids[proven_pc].s.N);
+            bool leads = true;
+            for (size_t i = 0; i < kids.size(); ++i) {
+                if (static_cast<int>(i) != proven_pc &&
+                    static_cast<int>(kids[i].s.N) >= pc_n) {
+                    leads = false;
+                    break;
+                }
+            }
+            if (leads || root_->visit_count() >= params_.sims_max) {
+                es_tripped_ = true;
+                es_stop_reason_ = "proven";
+            }
+        } else if (params_.sticky_bounds && !es_tripped_ && root_->ordered_children.size() >= 2) {
+            // Only-1-survivor stop: if all legal moves except one are proven-lost,
+            // stop once that single surviving move leads in visits.
+            const auto& kids = root_->ordered_children;
+            const float root_pov = root_->get_stm_pov();
+            int surv_idx = -1;
+            int n_lost = 0;
+            for (size_t i = 0; i < kids.size(); ++i) {
+                if (kids[i].s.is_proven() && kids[i].s.lo() * root_pov < 0.0f) {
+                    ++n_lost;
+                } else {
+                    surv_idx = static_cast<int>(i);
+                }
+            }
+            if (n_lost == static_cast<int>(kids.size()) - 1 && surv_idx >= 0) {
+                const int surv_n = static_cast<int>(kids[surv_idx].s.N);
+                bool leads = true;
+                for (size_t i = 0; i < kids.size(); ++i) {
+                    if (static_cast<int>(i) != surv_idx &&
+                        static_cast<int>(kids[i].s.N) >= surv_n) {
+                        leads = false;
+                        break;
+                    }
+                }
+                if (leads || root_->visit_count() >= params_.sims_max) {
+                    es_tripped_ = true;
+                    es_stop_reason_ = "only_survivor";
+                }
+            }
+        }
+
         // checked every descent (not once per Python tick), so this lands
         // on exact sim counts even through a mate-lock TERMINAL run
         bool at_check_in = false;
-        if (tag != CollectTag::BLOCKED && params_.ctrl_enable) {
+        if (!es_tripped_ && proven_pc < 0 && tag != CollectTag::BLOCKED && params_.ctrl_enable) {
             // sims_max is a whole number of check-ins, so the check-in at
             // sims_max makes the stop-or-extend call; the budget check is a
             // backstop
@@ -1805,6 +1888,110 @@ std::pair<float,int> MCTSTree::depth_stats() const {
     return {avg, dmax};
 }
 
+std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_pov,
+                                            uint16_t first_move, int rem_est,
+                                            int max_plies) {
+    std::vector<ProvenPVStep> out;
+    if (winner_pov != 1 && winner_pov != -1) return out;
+    const int8_t winner = static_cast<int8_t>(winner_pov);
+    backend::Board walk = b;
+    uint64_t ws = compute_window_sum(walk);
+    int rem = std::max(1, rem_est);
+
+    for (int step = 0; step < max_plies; ++step) {
+        const backend::TerminalOrMoves tom = walk.terminal_or_legal_moves();
+        if (tom.terminal_value || tom.moves.empty()) break;
+
+        const bool is_atk = (walk.white_to_move() ? 1 : -1) == winner;
+        uint16_t mv = (step == 0) ? first_move : 0;
+
+        if (mv == 0) {
+            const uint64_t key = walk.cache_key(tom.rep);
+            const uint64_t sig = compute_proof_sig(
+                ws, static_cast<uint8_t>(walk.halfmove_clock()));
+            if (const MateTTEntry* e = mate_tt().lookup(key, sig)) {
+                if (e->is_proven() && e->lo == winner && e->proof_move != 0) {
+                    mv = e->proof_move;
+                    rem = std::max(1, static_cast<int>(e->end_plies));
+                }
+            }
+        }
+        if (mv == 0) {
+            ScoutLimits slim;
+            slim.nodes = 50000;
+            slim.plies = std::min(32, std::max(2, rem + 2));
+            slim.time_us = 2000;
+            slim.side = is_atk ? 1 : -1;
+            const ScoutResult sr = mate_scout(walk, slim, &mate_tt(), ws);
+            if (sr.result != 0 && sr.move != 0) {
+                mv = sr.move;
+                rem = std::max(1, sr.plies);
+            }
+        }
+        bool legal = false;
+        for (const chess::Move lm : tom.moves) {
+            if (lm.move() == mv) {
+                legal = true;
+                break;
+            }
+        }
+        if (!legal) break;
+
+        ProvenPVStep item;
+        item.uci = backend::Board::uci_from_packed(mv);
+        item.attacker = is_atk;
+
+        if (is_atk) {
+            for (const chess::Move lm : tom.moves) {
+                const uint64_t prev_ws = ws;
+                const uint64_t ph = walk.hash();
+                walk.push_packed(lm.move());
+                const uint64_t cws = (walk.halfmove_clock() == 0)
+                    ? 0ULL : (prev_ws + mix64(ph));
+                int mate_plies = 0;
+                const backend::TerminalOrMoves ctom = walk.terminal_or_legal_moves();
+                if (ctom.terminal_value && *ctom.terminal_value != 0.0f) {
+                    mate_plies = 1;
+                } else if (!ctom.terminal_value) {
+                    const uint64_t ckey = walk.cache_key(ctom.rep);
+                    const uint64_t csig = compute_proof_sig(
+                        cws, static_cast<uint8_t>(walk.halfmove_clock()));
+                    if (const MateTTEntry* ce = mate_tt().lookup(ckey, csig)) {
+                        if (ce->is_proven() && ce->lo == winner) {
+                            mate_plies = 1 + std::max(0, static_cast<int>(ce->end_plies));
+                        }
+                    }
+                }
+                walk.unmake();
+                if (mate_plies == 0 && lm.move() == mv) {
+                    mate_plies = std::max(1, rem);
+                }
+                if (mate_plies > 0) {
+                    item.co_mates.emplace_back(
+                        backend::Board::uci_from_packed(lm.move()), mate_plies);
+                }
+            }
+        }
+
+        const uint64_t ph = walk.hash();
+        walk.push_packed(mv);
+        ws = (walk.halfmove_clock() == 0) ? 0ULL : (ws + mix64(ph));
+        rem = std::max(1, rem - 1);
+        out.push_back(std::move(item));
+    }
+    return out;
+}
+
+std::vector<ProvenPVStep> MCTSTree::proven_pv(int max_plies) const {
+    if (!root_ || !root_->is_proven() || root_->s->lo() == 0 || root_->proof_move == 0) {
+        return {};
+    }
+    return extract_proven_pv(
+        root_board_, static_cast<int>(root_->s->lo()),
+        root_->proof_move, std::max(1, static_cast<int>(root_->s->end_plies)),
+        max_plies);
+}
+
 std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string& start_move) const {
     std::vector<PVItem> pv;
     const MCTSNode* node = root_;
@@ -1914,6 +2101,12 @@ constexpr float CK_KL = 3.0f;
 constexpr float CK_Q_GAP = 4.0f;
 constexpr float CK_Q_GAP2 = 2.0f;
 constexpr float CK_PRIOR_FLOOR = 1e-6f;
+// contenders: effective count (sum n)^2 / sum n^2 over the completed
+// backups of the root moves whose Q is within CK_CONTENDER_Q of the
+// leader's, leader included; (count - 1) / CK_CONTENDERS, so a lone
+// leader reads 0
+constexpr float CK_CONTENDER_Q = 0.02f;
+constexpr float CK_CONTENDERS = 5.0f;
 }  // namespace
 
 void MCTSTree::snapshot_root_visits(std::vector<std::pair<uint16_t, int>>& out) const {
@@ -2001,7 +2194,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
             }
             o[3] = q[s];
             o[4] = qema[s];
-            o[5] = q[s];
+            o[5] = c->s->p_draw() / static_cast<float>(c->s->n_done());
         }
         o[7] = rp;
         o[8] = rank / CK_PRIOR_RANK;
@@ -2027,7 +2220,17 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
     lead[1] = (q[0] - q[1]) * CK_Q_GAP2;
     lead[2] = (q[0] - best_q) * CK_Q_GAP;
     lead[3] = (q[0] - qema[0]) * CK_Q_GAP;
-    lead[4] = 0.0f;
+    double sum_n = 0.0, sum_n2 = 0.0;
+    if (has_q[0]) {
+        for (int i = 0; i < n; ++i) {
+            const int nd = kids[i].s.n_done();
+            if (nd <= 0 || flip * kids[i].s.Q() < q[0] - CK_CONTENDER_Q) continue;
+            sum_n += nd;
+            sum_n2 += static_cast<double>(nd) * nd;
+        }
+    }
+    lead[4] = sum_n2 > 0.0
+        ? static_cast<float>((sum_n * sum_n / sum_n2 - 1.0) / CK_CONTENDERS) : 0.0f;
     lead[5] = (qema[0] - best_qema) * CK_Q_GAP;
     lead[6] = share[0] - share[1];
     lead[7] = step.changes / CK_LEADER_CHANGES;
@@ -2180,6 +2383,9 @@ void MCTSTree::ctrl_check_in(int root_n) {
     if (!model) throw std::runtime_error("search controller: model unloaded mid-search");
     const auto t0 = std::chrono::steady_clock::now();
     MCTSNode* r = root_;
+    if (params_.sticky_bounds && r->is_proven() && r->proven_child() >= 0) {
+        return;  // never rebuild or extend a proven root; proven-lead stop handles it
+    }
     if (!r->sharp_tagged) r->tag_sharp_children(root_board().raw_board());
     if (!ctrl_state_.ready()) {
         ctrl_context_ = r->search_context_features(root_board());

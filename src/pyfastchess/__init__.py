@@ -44,6 +44,7 @@ mate_tt_stats = _core.mate_tt_stats
 mate_tt_clear = _core.mate_tt_clear
 mate_tt_lookup = _core.mate_tt_lookup
 mate_scout = _core.mate_scout
+extract_proven_pv = _core.extract_proven_pv
 
 # misc helpers
 terminal_value_white_pov = _core.terminal_value_white_pov
@@ -72,24 +73,32 @@ controller_run = _core.controller_run
 
 def load_search_controller(ctrl_dir):
     """Load an exported controller (<checkpoint>.ctrl/ from chessbot's
-    export_controller) for every tree in this process. Its meta.json must
-    match the compiled feature layout exactly; any mismatch raises."""
+    export_controller) for every tree in this process. The context layout
+    and check-in interval must match the build exactly; every check-in name
+    in meta.json must be one this build computes, and the model is fed those
+    columns in meta.json's order. Any mismatch raises."""
     import json
     with open(_os.path.join(ctrl_dir, "meta.json")) as f:
         meta = json.load(f)
-    want = {"feature_version": CTRL_FEATURE_VERSION, "check_every": CTRL_CHECK_EVERY,
-            "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES),
-            "checkin_names": list(CHECK_IN_FEATURE_NAMES)}
+    want = {"check_every": CTRL_CHECK_EVERY,
+            "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES)}
     for key, value in want.items():
         if meta.get(key) != value:
             raise ValueError(f"search controller {ctrl_dir}: {key} does not match this "
                              f"build ({meta.get(key)!r} vs {value!r})")
+    built = list(CHECK_IN_FEATURE_NAMES)
+    names = meta.get("checkin_names") or []
+    missing = [n for n in names if n not in built]
+    if not names or missing or len(set(names)) != len(names):
+        raise ValueError(f"search controller {ctrl_dir}: checkin_names not computed by "
+                         f"this build ({CTRL_FEATURE_VERSION}): missing {missing!r}")
     if meta.get("heads") not in ("two_head", "quality_only"):
         raise ValueError(f"search controller {ctrl_dir}: unknown heads {meta.get('heads')!r}")
     _core._load_search_controller(_os.path.join(ctrl_dir, "init.onnx"),
                                   _os.path.join(ctrl_dir, "step.onnx"),
                                   [int(r) for r in meta["cache_rows"]],
-                                  meta["heads"] == "two_head")
+                                  meta["heads"] == "two_head",
+                                  [built.index(n) for n in names])
     return meta
 
 
@@ -119,6 +128,7 @@ __all__ = [
     "mate_tt_clear",
     "mate_tt_lookup",
     "mate_scout",
+    "extract_proven_pv",
     "terminal_value_white_pov",
     "build_sometimes_legal_mask",
     "lc0_features_float",

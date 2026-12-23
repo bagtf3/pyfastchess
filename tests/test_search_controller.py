@@ -23,7 +23,7 @@ from search_harness import (GOLDEN_CASES, MID_FEN, START_FEN, hashed_infer,  # n
 CTRL_DIR = os.environ.get(
     "PYFASTCHESS_CTRL_DIR",
     "D:/Data/chessbot_data/experiments/collections/ctrl_collect_150k_20261115_104609/"
-    "controller_M_two_head_1024.ctrl")
+    "controller_M_two_head_1024_noqmm.ctrl")
 GOLDEN = os.path.join(os.path.dirname(__file__), "data", "golden_search.json")
 
 pytestmark = pytest.mark.skipif(not os.path.isdir(CTRL_DIR), reason="no exported controller")
@@ -285,9 +285,9 @@ def test_validation_errors(tmp_path):
     bad = tmp_path / "bad.ctrl"
     shutil.copytree(CTRL_DIR, bad)
     meta = json.loads((bad / "meta.json").read_text())
-    meta["feature_version"] = "context48-v0/checkin64-v1"
+    meta["checkin_names"] = meta["checkin_names"][:-1] + ["not_a_feature"]
     (bad / "meta.json").write_text(json.dumps(meta))
-    with pytest.raises(ValueError, match="feature_version"):
+    with pytest.raises(ValueError, match="checkin_names"):
         pf.load_search_controller(str(bad))
 
 

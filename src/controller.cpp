@@ -12,6 +12,7 @@ struct ControllerModel {
     Ort::Session step{nullptr};
     Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     std::vector<int> cache_rows;
+    std::vector<int> columns;
     bool two_head = true;
     std::vector<std::string> init_in, init_out, step_in, step_out;
 };
@@ -63,13 +64,18 @@ Ort::Value tensor(const ControllerModel& m, std::vector<float>& buf,
 }  // namespace
 
 void load_controller(const std::string& init_path, const std::string& step_path,
-                     const std::vector<int>& cache_rows, bool two_head) {
+                     const std::vector<int>& cache_rows, bool two_head,
+                     const std::vector<int>& columns) {
+    expect(!columns.empty(), "no check-in columns");
+    for (int c : columns)
+        expect(c >= 0 && c < 64, "check-in column out of range");
     auto m = std::make_unique<ControllerModel>();
     const auto so = session_options();
     m->init = Ort::Session(m->env, std::filesystem::path(init_path).c_str(), so);
     m->step = Ort::Session(m->env, std::filesystem::path(step_path).c_str(), so);
     m->cache_rows = cache_rows;
     m->two_head = two_head;
+    m->columns = columns;
     m->init_in = io_names(m->init, true);
     m->init_out = io_names(m->init, false);
     m->step_in = io_names(m->step, true);
@@ -88,7 +94,9 @@ void load_controller(const std::string& init_path, const std::string& step_path,
     expect(m->step_in == want_in, "step graph inputs do not match the exported layout");
     expect(m->step_out == want_out, "step graph outputs do not match the exported layout");
     expect(io_shape(m->init, true, 0) == (std::vector<int64_t>{1, 48}), "context must be (1, 48)");
-    expect(io_shape(m->step, true, 0) == (std::vector<int64_t>{1, 64}), "check-in must be (1, 64)");
+    expect(io_shape(m->step, true, 0) ==
+               (std::vector<int64_t>{1, static_cast<int64_t>(columns.size())}),
+           "check-in width must equal the number of meta.json check-in names");
     expect(io_shape(m->step, false, 0) == (std::vector<int64_t>{1, 2}), "logits must be (1, 2)");
     expect(io_shape(m->init, false, 1) == (std::vector<int64_t>{static_cast<int64_t>(nb), CTRL_WIDTH}),
            "film_scale rows must equal the number of conv blocks");
@@ -101,6 +109,10 @@ void load_controller(const std::string& init_path, const std::string& step_path,
 
 const ControllerModel* controller_model() { return g_model.get(); }
 bool controller_two_head() { return g_model && g_model->two_head; }
+const std::vector<int>& controller_columns() {
+    static const std::vector<int> none;
+    return g_model ? g_model->columns : none;
+}
 
 void ControllerState::init(const ControllerModel& m, const float* context) {
     const size_t nb = m.cache_rows.size();
@@ -131,13 +143,14 @@ void ControllerState::init(const ControllerModel& m, const float* context) {
 std::array<float, 2> ControllerState::step(const ControllerModel& m, const float* checkin) {
     const size_t nb = m.cache_rows.size();
     const int nxt = cur_ ^ 1;
-    std::vector<float> ck(checkin, checkin + 64);
+    std::vector<float> ck(m.columns.size());
+    for (size_t j = 0; j < m.columns.size(); ++j) ck[j] = checkin[m.columns[j]];
     std::vector<float> logits(2, 0.0f);
 
     std::vector<Ort::Value> in, out;
     in.reserve(6 + nb);
     out.reserve(3 + nb);
-    in.push_back(tensor(m, ck, {1, 64}));
+    in.push_back(tensor(m, ck, {1, static_cast<int64_t>(ck.size())}));
     in.push_back(tensor(m, p_, {1, CTRL_WIDTH}));
     in.push_back(tensor(m, film_scale_, {static_cast<int64_t>(nb), CTRL_WIDTH}));
     in.push_back(tensor(m, film_beta_, {static_cast<int64_t>(nb), CTRL_WIDTH}));

@@ -837,6 +837,23 @@ PYBIND11_MODULE(_core, m) {
           .def("depth_stats",        &MCTSTree::depth_stats)
           .def("principal_variation", &MCTSTree::principal_variation,
                py::arg("max_len") = 24, py::arg("start_move") = "")
+          .def("proven_pv", [](const MCTSTree& self, int max_plies) {
+               py::list out;
+               for (const auto& st : self.proven_pv(max_plies)) {
+                    py::dict d;
+                    d["uci"] = st.uci;
+                    d["attacker"] = st.attacker;
+                    py::list cm;
+                    for (const auto& kv : st.co_mates) {
+                         cm.append(py::make_tuple(kv.first, kv.second));
+                    }
+                    d["co_mates"] = cm;
+                    out.append(d);
+               }
+               return out;
+          }, py::arg("max_plies") = 64,
+             "Extract the proven-mate PV from root to checkmate using mate_tt "
+             "(with mate_scout fallback) and co-mating moves on attacker plies.")
           .def("advance_root", &MCTSTree::advance_root, py::arg("move_uci"),
                py::call_guard<py::gil_scoped_acquire>())
 
@@ -1263,6 +1280,35 @@ PYBIND11_MODULE(_core, m) {
              "-1 STM gets mated. result is STM-POV: +1 mates in plies, -1 gets "
              "mated in plies, 0 no proof; move is the mating move or longest defence.");
 
+          m.def("extract_proven_pv", [](const backend::Board& b, int winner_pov,
+                                        int max_plies, const std::string& first_move_uci) {
+               uint16_t first_mv = 0;
+               if (!first_move_uci.empty()) {
+                    const auto tom = b.terminal_or_legal_moves();
+                    for (const chess::Move lm : tom.moves) {
+                         if (backend::Board::uci_from_packed(lm.move()) == first_move_uci) {
+                              first_mv = lm.move();
+                              break;
+                         }
+                    }
+               }
+               py::list out;
+               for (const auto& st : extract_proven_pv(b, winner_pov, first_mv, max_plies, max_plies)) {
+                    py::dict d;
+                    d["uci"] = st.uci;
+                    d["attacker"] = st.attacker;
+                    py::list cm;
+                    for (const auto& kv : st.co_mates) {
+                         cm.append(py::make_tuple(kv.first, kv.second));
+                    }
+                    d["co_mates"] = cm;
+                    out.append(d);
+               }
+               return out;
+          }, py::arg("board"), py::arg("winner_pov"), py::arg("max_plies") = 32,
+             py::arg("first_move_uci") = "",
+             "Extract a proven-mate PV from board for winner_pov (+1 white, -1 black).");
+
           m.attr("BOARD_FEATURE_NAMES") = std::vector<std::string>{
                "hmc", "reps", "fullmove", "last_capture",
                "legal", "captures", "checks", "pawn_pushes", "king_moves", "in_check",
@@ -1278,7 +1324,7 @@ PYBIND11_MODULE(_core, m) {
           {
                std::vector<std::string> names{"checkin", "root_w", "root_d", "root_l"};
                const char* slot[] = {"share", "recency_share", "since_checkin", "q", "qema",
-                                     "qmm", "qds", "raw_prior", "prior_rank", "is_check",
+                                     "d", "qds", "raw_prior", "prior_rank", "is_check",
                                      "is_capture"};
                for (int s = 1; s <= 4; ++s) {
                     const std::string pre = "s" + std::to_string(s) + "_";
@@ -1286,7 +1332,7 @@ PYBIND11_MODULE(_core, m) {
                     for (const char* f : slot) names.push_back(pre + f);
                }
                for (const char* f : {"lead_run", "lead_q_gap2", "lead_q_gap_best",
-                                     "lead_q_qema", "lead_q_qmm", "lead_qema_gap_best",
+                                     "lead_q_qema", "lead_contenders", "lead_qema_gap_best",
                                      "lead_visit_gap", "lead_changes", "lead_unique",
                                      "visit_entropy", "eff_visited", "visited_frac",
                                      "top3_share", "kl_visits_prior"})
@@ -1323,7 +1369,7 @@ PYBIND11_MODULE(_core, m) {
                {MCTSTree::CTRL_RULE_REBUILD, "rebuild"}};
           m.def("_load_search_controller", &load_controller,
                py::arg("init_path"), py::arg("step_path"), py::arg("cache_rows"),
-               py::arg("two_head"),
+               py::arg("two_head"), py::arg("columns"),
                "Load the exported init / step graphs; use "
                "pyfastchess.load_search_controller, which checks meta.json first.");
           m.def("search_controller_loaded", []() { return controller_model() != nullptr; });
@@ -1331,23 +1377,34 @@ PYBIND11_MODULE(_core, m) {
                                      py::array_t<float, py::array::c_style | py::array::forcecast> checkins) {
                const ControllerModel* model = controller_model();
                if (!model) throw std::runtime_error("no search controller loaded");
-               if (context.size() != NUM_SEARCH_CONTEXT_FEATURES || checkins.ndim() != 2 ||
-                   checkins.shape(1) != NUM_CHECK_IN_FEATURES)
-                    throw std::invalid_argument("expected context (48,) and checkins (T, 64)");
+               const auto& cols = controller_columns();
+               const py::ssize_t width = checkins.ndim() == 2 ? checkins.shape(1) : -1;
+               const bool picked = width == static_cast<py::ssize_t>(cols.size());
+               if (context.size() != NUM_SEARCH_CONTEXT_FEATURES ||
+                   (width != NUM_CHECK_IN_FEATURES && !picked))
+                    throw std::invalid_argument(
+                         "expected context (48,) and checkins (T, 64) or (T, model columns)");
                ControllerState state;
                state.init(*model, context.data());
                const py::ssize_t t = checkins.shape(0);
                py::array_t<float> out({t, py::ssize_t{2}});
                auto o = out.mutable_unchecked<2>();
+               CheckInFeatures full{};
                for (py::ssize_t i = 0; i < t; ++i) {
-                    const auto pr = state.step(*model, checkins.data(i, 0));
+                    const float* row = checkins.data(i, 0);
+                    if (width != NUM_CHECK_IN_FEATURES) {
+                         for (size_t j = 0; j < cols.size(); ++j) full[cols[j]] = row[j];
+                         row = full.data();
+                    }
+                    const auto pr = state.step(*model, row);
                     o(i, 0) = pr[0];
                     o(i, 1) = pr[1];
                }
                return out;
           }, py::arg("context"), py::arg("checkins"),
              "Head probabilities (T, 2) for one search's check-ins, stepped through the "
-             "cached graphs exactly as a tree does; for parity tests.");
+             "cached graphs exactly as a tree does; for parity tests. checkins are the "
+             "full layout (T, 64) or the model's own columns.");
 
           m.def("bench_search_context_features", &bench_search_context_features,
                py::arg("boards"), py::arg("reps") = 200,
