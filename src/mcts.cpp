@@ -414,7 +414,7 @@ void MCTSNode::relink_children() noexcept {
         if (ce.body) pool->body(ce.body)->s = &ce.s;
 }
 
-// ------------------------- TreePools -------------------------
+// TreePools
 
 uint32_t TreePools::new_body() {
     const uint32_t id = next_body_++;
@@ -474,7 +474,7 @@ TreePools::Stats TreePools::stats() const noexcept {
     return st;
 }
 
-// ------------------------- MCTSTree -------------------------
+// MCTSTree
 // mcts.cpp (constructor)
 MCTSTree::MCTSTree(const backend::Board& root_board, const SearchParams& params)
 {
@@ -2090,7 +2090,7 @@ void MCTSTree::reset_search_state() {
 
 namespace {
 // divisors for the check-in counts, and multipliers for the small leader
-// Q gaps, tuned on real-NN check-ins (search_controller_model.md)
+// Q gaps, tuned on real-NN check-ins
 constexpr float CK_CHECKIN = 40.0f;
 constexpr float CK_PRIOR_RANK = 10.0f;
 constexpr float CK_LEADER_RUN = 25.0f;
@@ -2287,7 +2287,7 @@ void MCTSTree::commit_check_in(const LeaderStep& step) {
     snapshot_root_visits(ctrl_.last_visits);
 }
 
-// --- search controller ---
+// search controller
 
 void MCTSTree::root_value_unscaled(float& q, float& d) const {
     q = d = 0.0f;

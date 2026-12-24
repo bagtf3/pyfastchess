@@ -34,7 +34,7 @@
 //
 // Use these accessors from C++ code. Implementation is in singleton_registry.cpp.
 
-// ---------------- Raw entry + stats ----------------
+// Raw entry + stats
 struct RawEntry {
     // single full policy vector (1858 sometimes-legal domain)
     std::vector<float> p_policy;
@@ -72,7 +72,7 @@ struct CacheStats {
     size_t invariant_fails = 0;   // hits rejected as misses; should stay 0
 };
 
-// ---------------- RawPolicyCache class ----------------
+// RawPolicyCache class
 class RawPolicyCache {
 public:
     explicit RawPolicyCache(size_t capacity = 72000);
@@ -93,7 +93,7 @@ private:
     void evict_if_needed();
 };
 
-// ---------------- Singletons accessors ----------------
+// Singletons accessors
 FlatCache& priors_cache();      // flat set-associative priors cache
 RawPolicyCache& raw_policy_cache(); // deque-eviction raw mailbox
 MateTT& mate_tt();              // 2-way MateTT

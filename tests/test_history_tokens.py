@@ -3,10 +3,8 @@ Reusable pytest suite for Board.history_tokens() / MCTSForest.get_all_history_to
 (the txc0 compact token-based history encoder).
 
 Self-contained: builds positions from push_uci() sequences only, no external game
-log data required. This is NOT the main correctness event for the encoder -- that
-comes later once the 4288 remap is wired into chessbot's Python side -- but it
-should catch obvious regressions (shape, vocab range, orientation, PAD, repetition
-semantics) immediately.
+log data required. Covers shape, vocab range, orientation, PAD and repetition
+semantics.
 """
 import numpy as np
 import pytest
@@ -32,9 +30,7 @@ def unpack(h, K):
     return frames, rep, int(cast), int(stm), int(hmc)
 
 
-# ---------------------------------------------------------------------------
 # Shape / dtype / vocab
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("K", K_LIST)
 def test_shape_and_dtype(K):
@@ -59,9 +55,7 @@ def test_vocab_range(K):
     assert hmc >= 0
 
 
-# ---------------------------------------------------------------------------
 # PAD behavior
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("K", [2, 4, 6, 8])
 def test_pad_on_fresh_board(K):
@@ -88,9 +82,7 @@ def test_partial_pad_after_few_moves():
     assert np.all(frames[n_real:] == HT_PAD)
 
 
-# ---------------------------------------------------------------------------
 # Orientation / STM freeze across frames
-# ---------------------------------------------------------------------------
 
 def test_frame0_matches_startpos_tokens():
     b = pf.Board()
@@ -127,9 +119,7 @@ def test_black_to_move_orientation_frozen_across_frames():
     assert them_pawn_sq_frame0 == 36
 
 
-# ---------------------------------------------------------------------------
 # Castling state packing
-# ---------------------------------------------------------------------------
 
 def test_castling_full_rights_at_start():
     b = pf.Board()
@@ -149,9 +139,7 @@ def test_castling_bits_drop_after_king_move():
     assert (cast & 0b0011) == 0b0011  # us (black) rights untouched
 
 
-# ---------------------------------------------------------------------------
 # Repetition semantics (boolean 0/1 only; matches LC0's isRepetition(1) convention)
-# ---------------------------------------------------------------------------
 
 def test_rep_zero_when_no_repeat():
     b = pf.Board()
@@ -231,9 +219,7 @@ def test_rep_matches_lc0_boolean_plane():
         assert lc0_flag == rep[f], f"frame {f}: lc0={lc0_flag} txc0={rep[f]}"
 
 
-# ---------------------------------------------------------------------------
 # Cross-encoder congruence (occupancy / stm / hmc against lc0_features)
-# ---------------------------------------------------------------------------
 
 def xc0_to_txc0_vocab(tok):
     if tok == 0:

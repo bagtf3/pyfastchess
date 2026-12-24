@@ -33,7 +33,7 @@ static inline int ctzll_u64(uint64_t x) {
 
 namespace backend {
 
-// ----------------- Helpers -----------------
+// Helpers
 
 std::string Board::color_to_char(chess::Color c) {
     return (c == chess::Color::WHITE) ? "w" : "b";
@@ -61,7 +61,7 @@ std::string backend::Board::result_to_string(chess::GameResult g) {
     return "none";
 }
 
-// ----------------- Ctors -----------------
+// Ctors
 
 Board::Board() : board_{} {
     // default constructor of chess::Board is startpos
@@ -74,7 +74,7 @@ Board::Board(const std::string& fen) : board_{} {
     }
 }
 
-// ----------------- Core API -----------------
+// Core API
 
 std::string Board::fen(bool include_counters) const {
     return board_.getFen(include_counters);
@@ -309,9 +309,6 @@ bool Board::is_pawn_move(const std::string& uci) const {
 
 bool Board::would_be_repetition(const std::string& uci, int count) const {
     // count = PRIOR occurrences, same convention as is_repetition() (2 = threefold).
-    // Default was previously 3, which required 3 PRIOR occurrences = 4 total --
-    // stricter than an actual threefold repetition. Now defaults to 2, matching
-    // is_repetition()'s own default.
     chess::Move mv = chess::uci::uciToMove(board_, uci);
     if (mv == chess::Move::NO_MOVE) return false;
     chess::Board tmp = board_;      // cheap copy, keeps this method const

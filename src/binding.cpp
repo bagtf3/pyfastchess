@@ -628,7 +628,7 @@ PYBIND11_MODULE(_core, m) {
                return out;
           });
 
-     // --- SearchParams ---
+     // SearchParams
      {
           py::class_<SearchParams> sp(m, "SearchParams");
           sp.def(py::init([](py::kwargs kw) {
@@ -643,7 +643,7 @@ PYBIND11_MODULE(_core, m) {
 #undef X
      }
 
-     // --- MCTSTree ---
+     // MCTSTree
      py::class_<MCTSTree>(m, "MCTSTree")
           .def("__repr__", [](const MCTSTree& t){
                const MCTSNode* r = t.root();

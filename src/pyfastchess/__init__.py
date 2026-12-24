@@ -72,7 +72,7 @@ controller_run = _core.controller_run
 
 
 def load_search_controller(ctrl_dir):
-    """Load an exported controller (<checkpoint>.ctrl/ from chessbot's
+    """Load an exported controller (<checkpoint>.ctrl/ from xerces'
     export_controller) for every tree in this process. The context layout
     and check-in interval must match the build exactly; every check-in name
     in meta.json must be one this build computes, and the model is fed those

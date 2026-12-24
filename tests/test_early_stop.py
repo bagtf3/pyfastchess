@@ -1,7 +1,7 @@
 """The "full" budget stop and reset_early_stop, without the search controller.
 
 Pure pyfastchess-level tests: build a tree, drive collect_many_leaves with a
-deterministic stub eval (no chessbot dependency), and check es_stop_reason.
+deterministic stub eval (no xerces dependency), and check es_stop_reason.
 """
 import numpy as np
 import pyfastchess as pf

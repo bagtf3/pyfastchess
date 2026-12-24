@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <cstring>
 
-// ---------- RawPolicyCache implementation ----------
+// RawPolicyCache implementation
 RawPolicyCache::RawPolicyCache(size_t capacity)
   : capacity_(capacity) {
     map_.reserve(std::min<size_t>(capacity, 4288));
@@ -85,7 +85,7 @@ size_t RawPolicyCache::capacity() const {
     return capacity_;
 }
 
-// ---------- Singletons (priors, raw) ----------
+// Singletons (priors, raw)
 // create static Cache objects with requested capacities
 FlatCache& priors_cache() {
     static FlatCache c(size_t{1} << 21, 8, true);
@@ -102,7 +102,7 @@ MateTT& mate_tt() {
     return tt;
 }
 
-// ---------- convenience wrappers ----------
+// convenience wrappers
 CacheStats priors_cache_stats() {
     FlatCache& c = priors_cache();
     CacheStats s;

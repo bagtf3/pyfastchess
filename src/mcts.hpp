@@ -337,7 +337,7 @@ static_assert(sizeof(NodeStats) == 20, "NodeStats packing");
 struct TreePools;
 
 struct alignas(64) MCTSNode {
-    // --- Priors / children ---
+    // Priors / children
     // Canonical child entry, 32 B: the child's stats, the move, its priors and
     // the child's body id; everything PUCT scans in one array.
     struct ChildEntry {
@@ -362,7 +362,7 @@ struct alignas(64) MCTSNode {
         ChildEntry& operator[](size_t i) const noexcept { return p[i]; }
     };
 
-    // === Cache line 0 (64 B): hot descent & backup fields ===
+    // Cache line 0 (64 B): hot descent & backup fields
     MCTSNode* parent = nullptr;           // 8 B (off 0)
     NodeStats* s = nullptr;               // 8 B (off 8)
     Children ordered_children;            // 16 B (off 16)
@@ -382,7 +382,7 @@ struct alignas(64) MCTSNode {
     bool children_have_priors = false;    // 1 B (off 62)
     bool sharp_tagged = false;            // 1 B (off 63)
 
-    // === Cache line 1 (64 B): cold / expansion / proof fields ===
+    // Cache line 1 (64 B): cold / expansion / proof fields
     uint64_t window_sum = 0;              // 8 B (off 64)
     uint32_t queued_epoch = 0;            // 4 B (off 72)
     f16 nn_win{};                         // 2 B (off 76): NN leaf win, white-POV

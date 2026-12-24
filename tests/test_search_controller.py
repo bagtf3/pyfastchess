@@ -2,7 +2,7 @@
 features, the stop / lock / extension rules, the play-order tie-break and
 validation. Stub evals only, no GPU.
 
-Needs an exported two-head controller (chessbot export_controller); set
+Needs an exported two-head controller (xerces export_controller); set
 PYFASTCHESS_CTRL_DIR to its .ctrl directory or rely on the default path.
 """
 import json
