@@ -54,7 +54,7 @@ def test_mate_outranks_fifty_move_rule():
 def test_agrees_with_is_game_over(fen):
     """Fused path must not disagree with the legacy string-based check."""
     b = pf.Board(fen)
-    reason, _result = b.is_game_over()
+    reason = b.is_game_over()[0]
     assert (tv(fen) is None) == (reason == "none")
 
 

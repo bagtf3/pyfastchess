@@ -203,14 +203,14 @@ def test_scout_mch_gate_triggers_on_high_mch():
     assert pf.SearchParams().scout_mch_gate == pytest.approx(0.12, abs=1e-6)
 
     def make_infer(mch_val):
-        def _infer(keys_np, enc_np):
+        def infer(keys_np, enc_np):
             n = len(keys_np)
             pol = np.zeros((n, POLICY_DIM), dtype=np.float32)
             # High |Q| = 0.9 to verify |Q| alone does NOT open the gate
             wdl = np.tile(np.array([0.95, 0.0, 0.05], dtype=np.float32), (n, 1))
             mch = np.full(n, mch_val, dtype=np.float32)
             return pol, wdl, mch
-        return _infer
+        return infer
 
     # Below default 0.12 gate: only root is scouted (calls == 1) even with |Q| = 0.9
     p_def = dict(PARAMS, sims_max=40, scout_plies=2, scout_nodes=1000)

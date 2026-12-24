@@ -237,7 +237,7 @@ def xc0_to_txc0_vocab(tok):
     raise ValueError(tok)
 
 
-_XC0_TO_TXC0 = np.vectorize(xc0_to_txc0_vocab)
+XC0_TO_TXC0 = np.vectorize(xc0_to_txc0_vocab)
 
 
 @pytest.mark.parametrize("moves", [
@@ -258,7 +258,7 @@ def test_frame0_congruent_with_xc0_64_and_lc0(moves):
     frame0 = frames[0]
 
     # xc0-64 occupancy/ownership/piece-type agrees with txc0 frame0
-    expected = _XC0_TO_TXC0(xc0)
+    expected = XC0_TO_TXC0(xc0)
     assert np.array_equal(expected, frame0)
 
     # lc0 occupancy (planes 0-11) agrees with txc0 frame0 piece identity
