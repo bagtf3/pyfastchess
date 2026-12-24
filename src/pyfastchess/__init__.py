@@ -1,13 +1,13 @@
-import os as _os
+import os
 from importlib import import_module
-from importlib.util import find_spec as _find_spec
-import numpy as _np
+from importlib.util import find_spec
+import numpy as np
 
 # _core links onnxruntime.dll, installed next to it (which, in an editable
 # install, is site-packages rather than this source dir); load that copy
 # rather than any other onnxruntime.dll on the search path
-if hasattr(_os, "add_dll_directory"):
-    _os.add_dll_directory(_os.path.dirname(_find_spec("pyfastchess._core").origin))
+if hasattr(os, "add_dll_directory"):
+    os.add_dll_directory(os.path.dirname(find_spec("pyfastchess._core").origin))
 
 _core = import_module("pyfastchess._core")
 
@@ -78,7 +78,7 @@ def load_search_controller(ctrl_dir):
     in meta.json must be one this build computes, and the model is fed those
     columns in meta.json's order. Any mismatch raises."""
     import json
-    with open(_os.path.join(ctrl_dir, "meta.json")) as f:
+    with open(os.path.join(ctrl_dir, "meta.json")) as f:
         meta = json.load(f)
     want = {"check_every": CTRL_CHECK_EVERY,
             "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES)}
@@ -94,8 +94,8 @@ def load_search_controller(ctrl_dir):
                          f"this build ({CTRL_FEATURE_VERSION}): missing {missing!r}")
     if meta.get("heads") not in ("two_head", "quality_only"):
         raise ValueError(f"search controller {ctrl_dir}: unknown heads {meta.get('heads')!r}")
-    _core._load_search_controller(_os.path.join(ctrl_dir, "init.onnx"),
-                                  _os.path.join(ctrl_dir, "step.onnx"),
+    _core._load_search_controller(os.path.join(ctrl_dir, "init.onnx"),
+                                  os.path.join(ctrl_dir, "step.onnx"),
                                   [int(r) for r in meta["cache_rows"]],
                                   meta["heads"] == "two_head",
                                   [built.index(n) for n in names])
@@ -104,7 +104,7 @@ def load_search_controller(ctrl_dir):
 
 def lc0_features_float(board):
     """Return board.lc0_features() as float32 (112, 8, 8) with rule50 scaled by /99.0."""
-    arr = board.lc0_features().astype(_np.float32)
+    arr = board.lc0_features().astype(np.float32)
     arr[109] /= 99.0
     return arr
 
