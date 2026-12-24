@@ -839,6 +839,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
     size_t new_count = 0;
     size_t cached_count = 0;
     size_t terminal_count = 0;
+    size_t proven_count = 0;
 
     uint64_t total_must_visit = 0;
     uint64_t total_blocked = 0;
@@ -969,6 +970,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
             ++cached_count;
         } else if (tag == CollectTag::TERMINAL) {
             ++terminal_count;
+            if (!node->is_terminal) ++proven_count;
         } else if (tag == CollectTag::BLOCKED) {
             break;
         }
@@ -982,6 +984,7 @@ CollectResults MCTSTree::collect_many_leaves(size_t n_new, size_t n_fastpath) {
     res.count_new = new_count;
     res.count_cached = cached_count;
     res.count_terminal = terminal_count;
+    res.count_proven = proven_count;
 
     res.total_must_visit = total_must_visit;
     res.total_blocked = total_blocked;

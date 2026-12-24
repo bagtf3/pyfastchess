@@ -963,6 +963,7 @@ PYBIND11_MODULE(_core, m) {
      py::class_<CollectResults>(m, "CollectResults")
           .def_readonly("count_new", &CollectResults::count_new)
           .def_readonly("count_terminal", &CollectResults::count_terminal)
+          .def_readonly("count_proven", &CollectResults::count_proven)
           .def_readonly("count_cached", &CollectResults::count_cached)
 
           .def_readonly("total_must_visit", &CollectResults::total_must_visit)

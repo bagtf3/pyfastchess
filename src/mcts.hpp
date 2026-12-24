@@ -46,7 +46,8 @@ struct CollectCounts {
 
 struct CollectResults {
     size_t count_new = 0;
-    size_t count_terminal = 0;
+    size_t count_terminal = 0;  // includes count_proven
+    size_t count_proven = 0;    // proven nodes used as exact leaves; the game is not over there
     size_t count_cached = 0;
 
     uint64_t total_must_visit = 0;
