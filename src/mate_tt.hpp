@@ -17,6 +17,11 @@ inline uint64_t compute_proof_sig(uint64_t window_sum, uint8_t hmc) noexcept {
     return window_sum + mix64(0xB0D5ULL + hmc);
 }
 
+// Stands in for the proof_sig of a disproof that met no draw by history
+// (fifty-move or repetition). Other histories can only add draws, and a draw
+// never helps the attacker, so it holds for all of them.
+constexpr uint64_t kAnyHistory = 0x5A17C0DE0D15B00FULL;
+
 // Reconstruct window_sum from a Board's reversible history (sum of mix64(hash)
 // over the last halfmove_clock() positions before b).
 uint64_t compute_window_sum(const backend::Board& b);
@@ -59,7 +64,7 @@ struct MateTTStats {
 };
 
 // Fixed-size, single-threaded, lock-free 2-way set-associative MateTT.
-// Default: 262,144 buckets x 2 slots = 524,288 entries = 16 MB.
+// Default: kDefaultBuckets.
 // Proof-preserving replacement: a disproof or partial bound never evicts a
 // proven entry (lo == hi).
 class MateTT {

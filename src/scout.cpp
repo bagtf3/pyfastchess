@@ -55,6 +55,7 @@ struct Scout {
     MateTT* tt = nullptr;
     uint64_t window_sum = 0;
     uint64_t nodes = 0;
+    uint64_t by_history = 0;  // draws by history met, in or out of the TT
     uint64_t budget = 0;
     bool timed = false;
     std::chrono::steady_clock::time_point deadline;
@@ -94,6 +95,26 @@ struct Scout {
         return b.halfMoveClock() >= 4 ? b.countRepetitions() : 0;
     }
 
+    // h0: by_history when the node was entered
+    void store_disproof(uint64_t key, uint64_t sig, uint64_t h0, bool is_atk, int left) {
+        tt->store_disproof(key, by_history == h0 ? kAnyHistory : sig, is_atk,
+                           static_cast<uint8_t>(std::min(left, 255)));
+    }
+
+    // a stored disproof to at least `left` plies; e: the entry under this
+    // history's own sig, if any
+    bool disproved(const MateTTEntry* e, uint64_t key, bool is_atk, int left) {
+        auto covers = [&](const MateTTEntry* x) {
+            return x && (is_atk ? x->no_atk_plies : x->no_def_plies) >= left;
+        };
+        if (!covers(tt->lookup(key, kAnyHistory))) {
+            if (!covers(e)) return false;
+            ++by_history;
+        }
+        tt->note_disproof_hit();
+        return true;
+    }
+
     uint64_t cur_proof_sig() const noexcept {
         return compute_proof_sig(window_sum, static_cast<uint8_t>(b.halfMoveClock()));
     }
@@ -104,12 +125,18 @@ struct Scout {
             uint16_t m = 0;
             const int len = mate_in_one(CheckInfo(b), m);
             // a drawn position only matters if there was a mate to lose
-            return len != kNone && drawn() ? kNone : len;
+            if (len == kNone || !drawn()) return len;
+            ++by_history;
+            return kNone;
         }
         // a draw on the board is never a win for the attacker
-        if (b.isHalfMoveDraw() || b.isInsufficientMaterial()) return kNone;
+        if (b.isInsufficientMaterial()) return kNone;
+        const uint64_t h0 = by_history;
         const int rep = repeats();
-        if (rep >= 2) return kNone;
+        if (rep >= 2 || b.isHalfMoveDraw()) {
+            ++by_history;
+            return kNone;
+        }
 
         const int8_t atk_pov = b.sideToMove() == chess::Color::WHITE ? 1 : -1;
         const bool use_tt = tt && (left >= kMinTTLeft || ply == 0);
@@ -118,23 +145,22 @@ struct Scout {
         if (use_tt) {
             key = backend::Board::cache_key(b, rep);
             sig = cur_proof_sig();
-            if (const MateTTEntry* e = tt->lookup(key, sig)) {
-                if (e->is_proven()) {
-                    if (e->lo == atk_pov) {
-                        if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
-                            tt->note_proof_hit();
-                            if (ply == 0) mate_move = e->proof_move;
-                            return e->end_plies;
-                        }
-                    } else {
-                        // Proven draw or defender win: attacker cannot force mate.
+            const MateTTEntry* e = tt->lookup(key, sig);
+            if (e && e->is_proven()) {
+                if (e->lo == atk_pov) {
+                    if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
                         tt->note_proof_hit();
-                        return kNone;
+                        if (ply == 0) mate_move = e->proof_move;
+                        return e->end_plies;
                     }
-                } else if (e->no_atk_plies >= left) {
-                    tt->note_disproof_hit();
+                } else {
+                    // Proven draw or defender win: attacker cannot force mate.
+                    tt->note_proof_hit();
+                    ++by_history;
                     return kNone;
                 }
+            } else if (disproved(e, key, /*is_atk=*/true, left)) {
+                return kNone;
             }
         }
 
@@ -146,25 +172,20 @@ struct Scout {
             if (use_tt)
                 tt->store_bounds(key, sig, atk_pov, atk_pov, static_cast<int16_t>(len), best);
         } else if (use_tt && !out) {
-            tt->store_disproof(key, sig, /*is_atk=*/true,
-                               static_cast<uint8_t>(std::min(left, 255)));
+            store_disproof(key, sig, h0, /*is_atk=*/true, left);
         }
         return len;
     }
 
-    // On the last ply only a check can mate. Capturing checks go first.
+    // On the last ply only a check can mate.
     int mate_in_one(const CheckInfo& ci, uint16_t& best) {
         chess::Movelist ml;
         checking_moves(b, ci, ml);
-        for (const bool tactical : {true, false}) {
-            for (const chess::Move m : ml) {
-                if (is_tactical(b, m) != tactical) continue;
-                if (!spend()) return kNone;
-                const bool mated = mates_by(b, m);
-                if (mated) {
-                    best = m.move();
-                    return 1;
-                }
+        for (const chess::Move m : ml) {
+            if (!spend()) return kNone;
+            if (mates_by(b, m)) {
+                best = m.move();
+                return 1;
             }
         }
         return kNone;
@@ -207,12 +228,16 @@ struct Scout {
     int defend(int ply, int left, bool chk) {
         // without the TT the draw rules can wait until a mate needs refuting
         const bool lazy = left < kMinTTLeft && ply > 0;
+        const uint64_t h0 = by_history;
         int rep = 0;
         if (!lazy) {
-            if (b.isHalfMoveDraw()) return is_checkmated(b) ? 0 : kNone;
+            if (b.isHalfMoveDraw() && is_checkmated(b)) return 0;
             if (b.isInsufficientMaterial()) return kNone;
             rep = repeats();
-            if (rep >= 2) return kNone;
+            if (rep >= 2 || b.isHalfMoveDraw()) {
+                ++by_history;
+                return kNone;
+            }
         }
 
         // Attacker is the opponent of the side to move.
@@ -223,23 +248,22 @@ struct Scout {
         if (use_tt) {
             key = backend::Board::cache_key(b, rep);
             sig = cur_proof_sig();
-            if (const MateTTEntry* e = tt->lookup(key, sig)) {
-                if (e->is_proven()) {
-                    if (e->lo == atk_pov) {
-                        if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
-                            tt->note_proof_hit();
-                            if (ply == 0) longest = e->proof_move;
-                            return e->end_plies;
-                        }
-                    } else {
-                        // Proven draw or defender win: defender escapes.
+            const MateTTEntry* e = tt->lookup(key, sig);
+            if (e && e->is_proven()) {
+                if (e->lo == atk_pov) {
+                    if (e->end_plies <= left && (ply > 0 || e->proof_move != 0)) {
                         tt->note_proof_hit();
-                        return kNone;
+                        if (ply == 0) longest = e->proof_move;
+                        return e->end_plies;
                     }
-                } else if (e->no_def_plies >= left) {
-                    tt->note_disproof_hit();
+                } else {
+                    // Proven draw or defender win: defender escapes.
+                    tt->note_proof_hit();
+                    ++by_history;
                     return kNone;
                 }
+            } else if (disproved(e, key, /*is_atk=*/false, left)) {
+                return kNone;
             }
         }
 
@@ -258,9 +282,7 @@ struct Scout {
             window_sum = ws;
             if (out) return kNone;
             if (al == kNone) {
-                if (use_tt)
-                    tt->store_disproof(key, sig, /*is_atk=*/false,
-                                       static_cast<uint8_t>(std::min(left, 255)));
+                if (use_tt) store_disproof(key, sig, h0, /*is_atk=*/false, left);
                 return kNone;
             }
             worst = al + 1;
@@ -288,9 +310,7 @@ struct Scout {
             if (out) return kNone;
             if (al == kNone) {
                 escape[ply] = m.move();
-                if (use_tt)
-                    tt->store_disproof(key, sig, /*is_atk=*/false,
-                                       static_cast<uint8_t>(std::min(left, 255)));
+                if (use_tt) store_disproof(key, sig, h0, /*is_atk=*/false, left);
                 return kNone;
             }
             if (al + 1 > worst) {
@@ -298,7 +318,10 @@ struct Scout {
                 worst_move = m.move();
             }
         }
-        if (lazy && drawn()) return kNone;
+        if (lazy && drawn()) {
+            ++by_history;
+            return kNone;
+        }
         if (ply == 0) longest = worst_move;
         if (use_tt)
             tt->store_bounds(key, sig, atk_pov, atk_pov, static_cast<int16_t>(worst),
