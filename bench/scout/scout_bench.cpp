@@ -117,6 +117,17 @@ struct Verify {
         if (tom.terminal_value) return;
         const chess::Board& rb = b.raw_board();
         const CheckInfo ci(rb);
+        chess::Movelist fast;
+        checking_moves(rb, ci, fast);
+        int at = 0;
+        for (const chess::Move m : tom.moves)
+            if (rb.givesCheck(m) != chess::CheckType::NO_CHECK &&
+                (at >= fast.size() || fast[at++].move() != m.move()))
+                at = fast.size() + 1;
+        if (at != fast.size()) {
+            ++bad_check;
+            std::printf("CHECKING MOVES MISMATCH %s\n", b.fen().c_str());
+        }
         for (const chess::Move m : tom.moves) {
             ++moves;
             const bool slow = rb.givesCheck(m) != chess::CheckType::NO_CHECK;
@@ -312,8 +323,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: see the header of scout_bench.cpp\n");
         return 2;
     }
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    SetThreadAffinityMask(GetCurrentThread(), 1ull << 2);
     const std::string mode = argv[1];
     const std::vector<Game> games = load_games(argv[2]);
     if (mode == "verify")

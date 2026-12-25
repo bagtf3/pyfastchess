@@ -149,6 +149,7 @@ public:
     // it is already known (terminal_or_legal_moves) to skip the scan.
     std::uint64_t cache_key() const;
     std::uint64_t cache_key(int rep) const;
+    static std::uint64_t cache_key(const chess::Board& b, int rep) noexcept;
 
     // Prefer this internally. side_to_move() builds a std::string just to
     // report one bit, and it was being called on hot paths to do it.

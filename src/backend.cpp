@@ -186,9 +186,11 @@ std::uint64_t Board::cache_key() const {
     return cache_key(board_.halfMoveClock() >= 4 ? board_.countRepetitions() : 0);
 }
 
-std::uint64_t Board::cache_key(int rep) const {
-    const int hmc = static_cast<int>(board_.halfMoveClock());
-    return board_.hash() ^ kSalts.v[std::min(rep, 1)][hmc_bucket(hmc)];
+std::uint64_t Board::cache_key(int rep) const { return cache_key(board_, rep); }
+
+std::uint64_t Board::cache_key(const chess::Board& b, int rep) noexcept {
+    const int hmc = static_cast<int>(b.halfMoveClock());
+    return b.hash() ^ kSalts.v[std::min(rep, 1)][hmc_bucket(hmc)];
 }
 
 bool Board::gives_double_attack(const std::string& uci, bool include_king) const {
