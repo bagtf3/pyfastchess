@@ -7,15 +7,11 @@
 namespace {
 
 constexpr int kNone = -1;
+constexpr int kMaxPly = 255;
 
-#ifndef SCOUT_TT_MIN
-#define SCOUT_TT_MIN 1
-#endif
-#ifndef SCOUT_REPLY
-#define SCOUT_REPLY 0
-#endif
-// shallowest `left` that reads and writes the MateTT
-constexpr int kMinTTLeft = SCOUT_TT_MIN;
+// Shallowest `left` that reads and writes the MateTT below the root: closer
+// to the leaves a table access costs more than the search it saves.
+constexpr int kMinTTLeft = 3;
 
 struct MoveBuf {
     uint16_t m[chess::constants::MAX_MOVES];
@@ -25,6 +21,33 @@ struct MoveBuf {
 
 bool is_tactical(const chess::Board& b, chess::Move m) noexcept {
     return b.isCapture(m) || m.typeOf() == chess::Move::PROMOTION;
+}
+
+// True only for a legal piece move or single pawn push, no promotion, of the
+// side to move, which must not be in check. False means "not known to be legal".
+bool legal_quiet(const chess::Board& b, chess::Move m) noexcept {
+    using namespace chess;
+    if (!m.move() || m.typeOf() != Move::NORMAL) return false;
+    const Color us = b.sideToMove();
+    const Square from = m.from(), to = m.to();
+    const Bitboard t = Bitboard::fromSquare(to);
+    const Piece pc = b.at(from);
+    if (pc == Piece::NONE || pc.color() != us || (b.us(us) & t)) return false;
+    const PieceType pt = pc.type();
+    if (pt == PieceType::KING)
+        return static_cast<bool>(attacks::king(from) & t) && !b.isAttacked(to, ~us);
+    if (pt == PieceType::PAWN) {
+        const int step = us == Color::WHITE ? 8 : -8;
+        if (to.index() != from.index() + step || (b.occ() & t)) return false;
+        if (to.rank() == Rank::RANK_1 || to.rank() == Rank::RANK_8) return false;
+    } else {
+        const Bitboard reach = pt == PieceType::KNIGHT   ? attacks::knight(from)
+                               : pt == PieceType::BISHOP ? attacks::bishop(from, b.occ())
+                               : pt == PieceType::ROOK   ? attacks::rook(from, b.occ())
+                                                         : attacks::queen(from, b.occ());
+        if (!(reach & t)) return false;
+    }
+    return !(pinned_pieces(b, us, b.kingSq(us)) & Bitboard::fromSquare(from));
 }
 
 struct Scout {
@@ -38,7 +61,8 @@ struct Scout {
     bool out = false;        // budget spent: every answer since is "no proof"
     uint16_t mate_move = 0;  // the attacker's first move in a proof
     uint16_t longest = 0;    // the root defender's move with the longest mate
-    uint16_t escape[256]{};  // per ply: the last reply that got away
+    uint16_t escape[kMaxPly + 1]{};  // per ply: the last reply that got away
+    uint16_t mater[kMaxPly + 1]{};   // per ply: the last attacking move that mated
 
     Scout(chess::Board& board, MateTT* t, uint64_t ws)
         : b(board), tt(t), window_sum(ws) {}
@@ -62,6 +86,10 @@ struct Scout {
             window_sum = b.halfMoveClock() == 0 ? 0ULL : window_sum + mix64(parent_hash);
     }
 
+    bool drawn() const noexcept {
+        return b.isHalfMoveDraw() || b.isInsufficientMaterial() || repeats() >= 2;
+    }
+
     int repeats() const noexcept {
         return b.halfMoveClock() >= 4 ? b.countRepetitions() : 0;
     }
@@ -72,6 +100,12 @@ struct Scout {
 
     // attacker to move: plies to the mate found within `left`, kNone if none
     int attack(int ply, int left) {
+        if (left < kMinTTLeft && ply > 0) {
+            uint16_t m = 0;
+            const int len = mate_in_one(CheckInfo(b), m);
+            // a drawn position only matters if there was a mate to lose
+            return len != kNone && drawn() ? kNone : len;
+        }
         // a draw on the board is never a win for the attacker
         if (b.isHalfMoveDraw() || b.isInsufficientMaterial()) return kNone;
         const int rep = repeats();
@@ -126,9 +160,7 @@ struct Scout {
             for (const chess::Move m : ml) {
                 if (is_tactical(b, m) != tactical) continue;
                 if (!spend()) return kNone;
-                b.makeMove(m);
-                const bool mated = no_evasion(b);
-                b.unmakeMove(m);
+                const bool mated = mates_by(b, m);
                 if (mated) {
                     best = m.move();
                     return 1;
@@ -145,18 +177,24 @@ struct Scout {
         MoveBuf order[4];
         for (const chess::Move m : ml)
             order[(ci.gives_check(b, m) ? 0 : 2) + (is_tactical(b, m) ? 0 : 1)].add(m);
+        // the move that last mated at this ply leads its group
+        for (MoveBuf& mb : order)
+            for (int i = 1; i < mb.n; ++i)
+                if (mb.m[i] == mater[ply]) std::swap(mb.m[0], mb.m[i]);
         for (const MoveBuf& mb : order) {
+            const bool chk = &mb < order + 2;
             for (int i = 0; i < mb.n; ++i) {
                 const chess::Move m(mb.m[i]);
                 if (!spend()) return kNone;
                 const uint64_t ws = window_sum;
                 push(m, left - 1);
-                const int dl = defend(ply + 1, left - 1);
+                const int dl = defend(ply + 1, left - 1, chk);
                 b.unmakeMove(m);
                 window_sum = ws;
                 if (out) return kNone;
                 if (dl != kNone) {
                     best = m.move();
+                    mater[ply] = best;
                     return dl + 1;
                 }
             }
@@ -165,12 +203,17 @@ struct Scout {
     }
 
     // defender to move, left >= 2: plies to the longest mate found when every
-    // move is mated within `left`, kNone if some move escapes
-    int defend(int ply, int left) {
-        if (b.isHalfMoveDraw()) return is_checkmated(b) ? 0 : kNone;
-        if (b.isInsufficientMaterial()) return kNone;
-        const int rep = repeats();
-        if (rep >= 2) return kNone;
+    // move is mated within `left`, kNone if some move escapes. chk: in check
+    int defend(int ply, int left, bool chk) {
+        // without the TT the draw rules can wait until a mate needs refuting
+        const bool lazy = left < kMinTTLeft && ply > 0;
+        int rep = 0;
+        if (!lazy) {
+            if (b.isHalfMoveDraw()) return is_checkmated(b) ? 0 : kNone;
+            if (b.isInsufficientMaterial()) return kNone;
+            rep = repeats();
+            if (rep >= 2) return kNone;
+        }
 
         // Attacker is the opponent of the side to move.
         const int8_t atk_pov = b.sideToMove() == chess::Color::WHITE ? -1 : 1;
@@ -200,10 +243,33 @@ struct Scout {
             }
         }
 
+        int worst = 0;
+        uint16_t worst_move = 0;
+        uint16_t tried = 0;
+        // the reply that last got away at this ply goes first, before any
+        // other move is generated
+        if (!chk && legal_quiet(b, chess::Move(escape[ply]))) {
+            tried = escape[ply];
+            if (!spend()) return kNone;
+            const uint64_t ws = window_sum;
+            push(chess::Move(tried), left - 1);
+            const int al = attack(ply + 1, left - 1);
+            b.unmakeMove(chess::Move(tried));
+            window_sum = ws;
+            if (out) return kNone;
+            if (al == kNone) {
+                if (use_tt)
+                    tt->store_disproof(key, sig, /*is_atk=*/false,
+                                       static_cast<uint8_t>(std::min(left, 255)));
+                return kNone;
+            }
+            worst = al + 1;
+            worst_move = tried;
+        }
+
         chess::Movelist ml;
         chess::movegen::legalmoves(ml, b);
         if (ml.empty()) return b.inCheck() ? 0 : kNone;
-#if SCOUT_REPLY
         // the reply that last got away at this ply goes first
         for (int i = 1; i < ml.size(); ++i) {
             if (ml[i].move() == escape[ply]) {
@@ -211,10 +277,8 @@ struct Scout {
                 break;
             }
         }
-#endif
-        int worst = 0;
-        uint16_t worst_move = ml[0].move();
         for (const chess::Move m : ml) {
+            if (m.move() == tried) continue;
             if (!spend()) return kNone;
             const uint64_t ws = window_sum;
             push(m, left - 1);
@@ -234,6 +298,7 @@ struct Scout {
                 worst_move = m.move();
             }
         }
+        if (lazy && drawn()) return kNone;
         if (ply == 0) longest = worst_move;
         if (use_tt)
             tt->store_bounds(key, sig, atk_pov, atk_pov, static_cast<int16_t>(worst),
@@ -269,8 +334,8 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
     const int d_start = (lim.side < 0) ? 2 : 1;
     const int d_step = (lim.side != 0) ? 2 : 1;
-    for (int d = d_start; d <= lim.plies && !s.out; d += d_step) {
-        const int len = d % 2 ? s.attack(0, d) : s.defend(0, d);
+    for (int d = d_start; d <= std::min(lim.plies, kMaxPly) && !s.out; d += d_step) {
+        const int len = d % 2 ? s.attack(0, d) : s.defend(0, d, b.in_check());
         if (!s.out) r.depth_done = d;
         if (len != kNone) {
             r.result = d % 2 ? 1 : -1;

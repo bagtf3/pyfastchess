@@ -38,7 +38,7 @@ add_executable(gauntlet
 )
 target_include_directories(gauntlet PRIVATE ${PFC_ROOT}/vendor ${PFC_ROOT}/src)
 target_compile_features(gauntlet PRIVATE cxx_std_17)
-target_compile_definitions(gauntlet PRIVATE BENCH_VARIANT="${VARIANT}" ${DEFS})
+target_compile_definitions(gauntlet PRIVATE BENCH_VARIANT="${VARIANT}" CHESS_USE_PEXT ${DEFS})
 if (MSVC)
   target_compile_options(gauntlet PRIVATE /permissive- /Zc:__cplusplus /arch:AVX2)
 endif()

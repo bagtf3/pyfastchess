@@ -138,7 +138,14 @@ struct Verify {
             }
             if (!slow) continue;
             ++checks;
+            chess::Board tmp = rb;
+            const bool by = mates_by(tmp, m);
             b.push_packed(m.move());
+            if (by != slow_mated(b) && !rb.isInsufficientMaterial() &&
+                rb.countRepetitions() < 2) {
+                ++bad_mate;
+                std::printf("MATES_BY MISMATCH %s\n", b.fen().c_str());
+            }
             leaf(b);
             b.unmake();
         }

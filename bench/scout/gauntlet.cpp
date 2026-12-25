@@ -9,7 +9,7 @@
 // depth: live positions to a fixed depth: cost of the same finished answer,
 //        fair to versions that search fewer nodes.
 // live:  live positions and mates at live_us of wall clock (0 = skipped).
-// Times are thread CPU cycles, best of reps per section, so a busy machine
+// Times are thread CPU cycles, average and best of reps per section, so a busy machine
 // adds noise but not waiting time. The TT is cleared before every call.
 #include <algorithm>
 #include <cstdint>
@@ -59,7 +59,7 @@ static uint64_t cycles() {
 }
 
 struct Run {
-    uint64_t cyc = UINT64_MAX, nodes = 0, answers = 0, tree = 0;
+    uint64_t cyc = UINT64_MAX, sum = 0, nodes = 0, answers = 0, tree = 0;
     int found = 0, wrong = 0, depth = 0;
 };
 
@@ -84,18 +84,19 @@ static Run run(const std::vector<Pos>& ps, int reps, L limits) {
             mix(r.answers, static_cast<uint64_t>(s.result * 1000 + s.plies));
             mix(r.tree, (s.nodes << 16) ^ s.move);
         }
+        r.sum = best.sum + r.cyc;
         r.cyc = std::min(r.cyc, best.cyc);
         best = r;
     }
     return best;
 }
 
-static void show(const char* name, const Run& r, size_t n) {
+static void show(const char* name, const Run& r, size_t n, int reps) {
     // cycles are at the 3.6 GHz base clock
     const double us = r.cyc / 3600.0;
-    std::printf("%-12s %-8s calls=%4zu ms=%8.2f us/call=%8.2f nodes=%9llu Mnps=%6.2f "
+    std::printf("%-12s %-8s calls=%4zu avg_ms=%8.2f best_ms=%8.2f us/call=%8.2f nodes=%9llu Mnps=%6.2f "
                 "found=%4d wrong=%d depth=%.2f answers=%08llx tree=%08llx\n",
-                BENCH_VARIANT, name, n, us / 1000.0, us / n,
+                BENCH_VARIANT, name, n, r.sum / 3.6e6 / reps, us / 1000.0, us / n,
                 static_cast<unsigned long long>(r.nodes), r.nodes / us, r.found, r.wrong,
                 static_cast<double>(r.depth) / n,
                 static_cast<unsigned long long>(r.answers >> 32),
@@ -126,20 +127,26 @@ int main(int argc, char** argv) {
         l.side = p.side;
         return l;
     };
-    show("mates", run(mates, reps, exact), mates.size());
+    const Run m = run(mates, reps, exact);
+    show("mates", m, mates.size(), reps);
+    if (m.found != static_cast<int>(mates.size()) || m.wrong) {
+        std::printf("%s FAIL: a known mate was missed or came back the wrong length\n",
+                    BENCH_VARIANT);
+        return 1;
+    }
     show("nodes", run(live, reps, [](const Pos& p) {
         ScoutLimits l;
         l.plies = 32;
         l.nodes = 256;
         l.side = p.side;
         return l;
-    }), live.size());
+    }), live.size(), reps);
     show("depth", run(live, reps, [](const Pos& p) {
         ScoutLimits l;
         l.plies = p.side > 0 ? 3 : 4;
         l.side = p.side;
         return l;
-    }), live.size());
+    }), live.size(), reps);
     if (live_us) {
         auto timed = [&](const Pos& p) {
             ScoutLimits l;
@@ -148,8 +155,8 @@ int main(int argc, char** argv) {
             l.side = p.side;
             return l;
         };
-        show("live", run(live, 1, timed), live.size());
-        show("livemate", run(mates, 1, timed), mates.size());
+        show("live", run(live, reps, timed), live.size(), reps);
+        show("livemate", run(mates, reps, timed), mates.size(), reps);
     }
     return 0;
 }

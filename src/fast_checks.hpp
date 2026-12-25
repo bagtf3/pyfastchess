@@ -178,6 +178,81 @@ inline bool is_checkmated(const chess::Board& b) noexcept {
     return b.inCheck() && no_evasion(b);
 }
 
+// no_evasion after the checking move m, m not played. Moves whose piece is not
+// simply lifted and dropped (pawns, castling) are played on the board.
+inline bool mates_by(chess::Board& b, chess::Move m) noexcept {
+    using namespace chess;
+    const PieceType pt = b.at<PieceType>(m.from());
+    if (m.typeOf() != Move::NORMAL || pt == PieceType::PAWN) {
+        b.makeMove(m);
+        const bool mated = no_evasion(b);
+        b.unmakeMove(m);
+        return mated;
+    }
+    const Color them = b.sideToMove();  // the attacker
+    const Color us = ~them;
+    const Square ksq = b.kingSq(us);
+    const Bitboard f = Bitboard::fromSquare(m.from()), t = Bitboard::fromSquare(m.to());
+    const Bitboard own = b.us(us) & ~t;
+    const Bitboard opp = (b.us(them) ^ f) | t;
+    const Bitboard occ = own | opp;
+    auto moved = [&](Bitboard set, bool has) {
+        return has ? (set & ~f) | t : set & ~t;
+    };
+    const bool queen = pt == PieceType::QUEEN;
+    const Bitboard diag = moved(b.pieces(PieceType::BISHOP, PieceType::QUEEN),
+                                queen || pt == PieceType::BISHOP);
+    const Bitboard orth = moved(b.pieces(PieceType::ROOK, PieceType::QUEEN),
+                                queen || pt == PieceType::ROOK);
+    const Bitboard knights = moved(b.pieces(PieceType::KNIGHT), pt == PieceType::KNIGHT);
+    const Bitboard all_pawns = b.pieces(PieceType::PAWN) & ~t;
+    const Bitboard opp_pawns = all_pawns & opp;
+    const Square opp_king = pt == PieceType::KING ? m.to() : b.kingSq(them);
+
+    const Bitboard occ_no_king = occ ^ Bitboard::fromSquare(ksq);
+    Bitboard esc = attacks::king(ksq) & ~own & ~attacks::king(opp_king);
+    while (esc) {
+        const Square s = esc.pop();
+        if (attacks::pawn(us, s) & opp_pawns) continue;
+        if (attacks::knight(s) & knights & opp) continue;
+        if (attacks::bishop(s, occ_no_king) & diag & opp) continue;
+        if (attacks::rook(s, occ_no_king) & orth & opp) continue;
+        return false;
+    }
+    const Bitboard checkers =
+        ((attacks::pawn(us, ksq) & opp_pawns) | (attacks::knight(ksq) & knights) |
+         (attacks::bishop(ksq, occ) & diag) | (attacks::rook(ksq, occ) & orth)) & opp;
+    if (checkers.count() > 1) return true;
+
+    Bitboard snipers = ((attacks::bishop(ksq, opp) & diag) |
+                        (attacks::rook(ksq, opp) & orth)) & opp;
+    Bitboard avail = own;
+    while (snipers) {
+        const Bitboard blk = between(ksq, snipers.pop()) & occ;
+        if (blk.count() == 1) avail &= ~blk;
+    }
+    const Square csq = checkers.lsb();
+    const Bitboard pawns = all_pawns & avail;
+    if (attacks::pawn(them, csq) & pawns) return false;
+    const Bitboard block = between(ksq, csq);
+    if (block) {
+        const uint64_t pw = pawns.getBits(), empty = ~occ.getBits();
+        const bool white = us == Color::WHITE;
+        const uint64_t one = (white ? pw << 8 : pw >> 8) & empty;
+        const uint64_t two = (white ? (one & 0x0000000000FF0000ULL) << 8
+                                    : (one & 0x0000FF0000000000ULL) >> 8) & empty;
+        if ((one | two) & block.getBits()) return false;
+    }
+    Bitboard target = block | checkers;
+    while (target) {
+        const Square s = target.pop();
+        if (attacks::knight(s) & knights & avail) return false;
+        if (attacks::bishop(s, occ) & diag & avail) return false;
+        if (attacks::rook(s, occ) & orth & avail) return false;
+    }
+    return true;
+}
+
 // The legal moves that give check, in legalmoves order.
 inline void checking_moves(const chess::Board& b, const CheckInfo& ci,
                            chess::Movelist& out) noexcept {

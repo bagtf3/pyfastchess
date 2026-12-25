@@ -38,6 +38,8 @@ target_compile_features(pyfastchess._core PRIVATE cxx_std_17)
 
 if (MSVC)
   target_compile_options(pyfastchess._core PRIVATE /permissive- /Zc:__cplusplus /arch:AVX2)
+  # slider lookups by the BMI2 pext instruction
+  target_compile_definitions(pyfastchess._core PRIVATE CHESS_USE_PEXT)
 endif()
 
 # Keep the module name stable so "import pyfastchess._core" works
