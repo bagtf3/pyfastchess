@@ -14,7 +14,7 @@ if not os.path.isdir(PKG):
     shutil.copy(os.path.join(ORT, "onnxruntime.dll"), PKG)
     shutil.copy(os.path.join(ROOT, "build", "pyd", "Release", "_core.cp310-win_amd64.pyd"), PKG)
 # the editable install's finder outranks sys.path
-sys.meta_path = [f for f in sys.meta_path if type(f).__name__ != "ScikitBuildInplaceFinder"]
+sys.meta_path = [f for f in sys.meta_path if not type(f).__name__.startswith("ScikitBuild")]
 sys.path.insert(0, os.path.dirname(PKG))
 os.chdir(ROOT)
 
