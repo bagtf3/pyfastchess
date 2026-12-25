@@ -3,9 +3,9 @@
 # base_commit. Builds only under build/, installs nothing, uses no GPU.
 #   1. fast tests against the slow path on ~500k random-walk positions
 #   2. fifty-move and repetition positions: the same answer from both
-#   3. 992 known mates and 3000 live positions, timed, 5 passes
+#   3. 1200 known mates and 3000 live positions, timed, 5 passes
 cd "$(dirname "$0")/../.."
-base=${1:-281805c}
+base=${1:-519f1cd}
 [ -d "build/src_$base" ] || {
   mkdir -p "build/src_$base"
   git archive "$base" src vendor | tar -x -C "build/src_$base"
