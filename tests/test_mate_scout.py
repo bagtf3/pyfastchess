@@ -267,6 +267,27 @@ def test_mate_tt_persists_across_priors_clear():
     assert r2["nodes"] < r1["nodes"]
 
 
+def test_stored_mate_beyond_depth_is_used():
+    """A mate held in the MateTT is reported even when it is longer than the
+    scout searches, for the attacker and, when every reply is lost, the defender."""
+    pf.mate_tt_clear()
+    pb = pf.Board(KC6.format(0))
+    assert pf.mate_scout(pb, plies=1)["result"] == 0
+    pb.push_uci("c6b6")
+    assert pf.mate_scout(pb, plies=2, side=-1)["plies"] == 2
+    pb.unmake()
+    r = pf.mate_scout(pb, plies=1)
+    assert r["result"] == 1 and r["plies"] == 3 and r["move"] == "c6b6"
+
+    # Kb6 with the reply's mate in 1 stored: black is lost in 2 at depth 1
+    pf.mate_tt_clear()
+    _, kid = boards(KC6.format(0), ["c6b6", "a8b8"])
+    assert pf.mate_scout(kid, plies=1)["plies"] == 1
+    _, pb = boards(KC6.format(0), ["c6b6"])
+    r = pf.mate_scout(pb, plies=1)
+    assert r["result"] == -1 and r["plies"] == 2 and r["move"] == "a8b8"
+
+
 def test_mate_tt_proof_sig_separates_histories():
     """Same board with different hmc / repetition history never shares MateTT proofs."""
     pf.mate_tt_clear()

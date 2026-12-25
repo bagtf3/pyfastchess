@@ -13,7 +13,10 @@
 // depths: the side to move mates; even: it gets mated), or searches only one
 // direction when side != 0 (+1 = STM mates, -1 = STM gets mated). One node
 // budget and one time limit cover the whole call; a search that runs out of
-// either emits only a proof it had already completed. The clock is read every
+// either emits only a proof it had already completed. A mate that rests on a
+// longer one stored in the MateTT is kept while the search looks for a shorter
+// one, and returned if none turns up; its length is then an upper bound and may
+// exceed the plies searched. The clock is read every
 // kClockEvery nodes.
 struct ScoutLimits {
     int nodes = 0;          // positions pushed, over every depth and direction;

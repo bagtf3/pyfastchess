@@ -4,28 +4,6 @@
 #include "singleton_registry.hpp"
 #include <algorithm>
 
-#include <cstdio>
-#include <cstdlib>
-
-// TEMP switch: 0 = today, 1 = use too-long stored wins, 2 = also look the
-// root's children up first. TEMP counters, printed at exit.
-static int ttw_mode() {
-    static const int m = std::getenv("SCOUT_TTW") ? std::atoi(std::getenv("SCOUT_TTW")) : 0;
-    return m;
-}
-struct TtwCount {
-    unsigned long long calls = 0, met = 0, met_lost = 0, plain = 0, composed = 0,
-        root_probe = 0, shorter = 0;
-    ~TtwCount() {
-        if (std::getenv("SCOUT_COUNT"))
-            std::fprintf(stderr, "ttw mode=%d calls=%llu met_long_win=%llu "
-                         "of_those_no_result=%llu found_within_depth=%llu "
-                         "found_from_stored_wins=%llu at_first_look=%llu\n",
-                         ttw_mode(), calls, met, met_lost, plain, composed, root_probe);
-    }
-};
-static TtwCount ttw;
-
 namespace {
 
 constexpr int kNone = -1;
@@ -83,7 +61,6 @@ struct Scout {
     std::chrono::steady_clock::time_point deadline;
     bool out = false;        // budget spent: every answer since is "no proof"
     uint16_t mate_move = 0;  // the attacker's first move in a proof
-    bool met_long = false;
     uint16_t longest = 0;    // the root defender's move with the longest mate
     uint16_t escape[kMaxPly + 1]{};  // per ply: the last reply that got away
     uint16_t mater[kMaxPly + 1]{};   // per ply: the last attacking move that mated
@@ -142,7 +119,9 @@ struct Scout {
         return compute_proof_sig(window_sum, static_cast<uint8_t>(b.halfMoveClock()));
     }
 
-    // attacker to move: plies to the mate found within `left`, kNone if none
+    // attacker to move: plies to the mate found, kNone if none. More than
+    // `left` means it rests on a longer mate from the TT, and that none within
+    // `left` was found
     int attack(int ply, int left) {
         if (left < kMinTTLeft && ply > 0) {
             uint16_t m = 0;
@@ -165,7 +144,7 @@ struct Scout {
         const bool use_tt = tt && (left >= kMinTTLeft || ply == 0);
         uint64_t key = 0;
         uint64_t sig = 0;
-        int known = kNone;        // a stored win longer than left
+        int known = kNone;  // a stored mate longer than left
         uint16_t known_move = 0;
         if (use_tt) {
             key = backend::Board::cache_key(b, rep);
@@ -178,8 +157,7 @@ struct Scout {
                         if (ply == 0) mate_move = e->proof_move;
                         return e->end_plies;
                     }
-                    met_long = true;
-                    if (ttw_mode() && e->proof_move) {
+                    if (e->proof_move) {
                         known = e->end_plies;
                         known_move = e->proof_move;
                         if (disproved(e, key, /*is_atk=*/true, left)) {
@@ -263,40 +241,48 @@ struct Scout {
         return won;
     }
 
+    // a stored mate still stands when the search for a shorter one ends
     int from_known(int known, uint16_t move, int ply) {
         if (known != kNone && ply == 0) longest = move;
         return known;
     }
 
-    // The root's children in the TT: the win they add up to, kNone if none.
-    int first_look(bool atk, uint16_t& move) {
+    // The mate the root's children already add up to in the TT, kNone if none:
+    // one lost child is enough for the attacker, the defender needs them all.
+    int stored_win(bool atk, uint16_t& move) {
         const int8_t win = (b.sideToMove() == chess::Color::WHITE) == atk ? 1 : -1;
         chess::Movelist ml;
         chess::movegen::legalmoves(ml, b);
-        int got = kNone;
-        for (const chess::Move m : ml) {
+        uint64_t keys[chess::constants::MAX_MOVES], sigs[chess::constants::MAX_MOVES];
+        auto lost = [&](int i) {
+            const MateTTEntry* e = tt->lookup(keys[i], sigs[i]);
+            return e && e->is_proven() && e->lo == win ? e->end_plies + 1 : kNone;
+        };
+        for (int i = 0; i < ml.size(); ++i) {
             const uint64_t ws = window_sum;
-            push(m, kMinTTLeft);
-            const MateTTEntry* e = nullptr;
-            if (!drawn())
-                e = tt->lookup(backend::Board::cache_key(b, repeats()), cur_proof_sig());
-            const int len = e && e->is_proven() && e->lo == win ? e->end_plies + 1 : kNone;
-            b.unmakeMove(m);
+            push(ml[i], kMinTTLeft);
+            keys[i] = backend::Board::cache_key(b, repeats());
+            sigs[i] = cur_proof_sig();
+            b.unmakeMove(ml[i]);
             window_sum = ws;
-            if (len == kNone) {
-                if (!atk) return kNone;
-                continue;
-            }
+            if (atk) tt->prefetch(keys[i]);
+            else if (lost(i) == kNone) return kNone;
+        }
+        int got = kNone;
+        for (int i = 0; i < ml.size(); ++i) {
+            const int len = lost(i);
+            if (len == kNone) continue;
             if (got == kNone || (atk ? len < got : len > got)) {
                 got = len;
-                move = m.move();
+                move = ml[i].move();
             }
         }
         return got;
     }
 
     // defender to move, left >= 2: plies to the longest mate found when every
-    // move is mated within `left`, kNone if some move escapes. chk: in check
+    // move is mated within `left`, kNone if some move escapes.
+    // More than `left` as in attack. chk: in check
     int defend(int ply, int left, bool chk) {
         // without the TT the draw rules can wait until a mate needs refuting
         const bool lazy = left < kMinTTLeft && ply > 0;
@@ -317,7 +303,7 @@ struct Scout {
         const bool use_tt = tt && (left >= kMinTTLeft || ply == 0);
         uint64_t key = 0;
         uint64_t sig = 0;
-        int known = kNone;        // a stored win longer than left
+        int known = kNone;  // a stored mate longer than left
         uint16_t known_move = 0;
         if (use_tt) {
             key = backend::Board::cache_key(b, rep);
@@ -330,8 +316,7 @@ struct Scout {
                         if (ply == 0) longest = e->proof_move;
                         return e->end_plies;
                     }
-                    met_long = true;
-                    if (ttw_mode() && e->proof_move) {
+                    if (e->proof_move) {
                         known = e->end_plies;
                         known_move = e->proof_move;
                         if (disproved(e, key, /*is_atk=*/false, left)) {
@@ -439,8 +424,8 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     s.budget = lim.nodes > 0 ? static_cast<uint64_t>(lim.nodes) : UINT64_MAX;
     s.timed = lim.time_us > 0;
     s.deadline = t0 + std::chrono::microseconds(lim.time_us);
-    // the shortest win put together from stored ones, longer than the depth
-    // that found it; returned if no depth finds one of its own
+    // the shortest mate resting on stored ones, returned if the search ends
+    // before it finds a shorter one
     int won = kNone, won_res = 0;
     uint16_t won_move = 0;
     auto keep = [&](int len, int res, uint16_t mv) {
@@ -450,14 +435,13 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
             won_move = mv;
         }
     };
-    if (ttw_mode() >= 2 && tt && !tt->empty()) {
+    if (tt && !tt->empty()) {
         for (const int res : {1, -1}) {
             if (lim.side && lim.side != res) continue;
             uint16_t mv = 0;
-            const int len = s.first_look(res > 0, mv);
+            const int len = s.stored_win(res > 0, mv);
             if (len != kNone) {
                 keep(len, res, mv);
-                ++ttw.root_probe;
                 break;
             }
         }
@@ -477,13 +461,7 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
             break;
         }
     }
-    ++ttw.calls;
-    ttw.met += s.met_long;
-    ttw.met_lost += s.met_long && !r.result;
-    if (r.result) {
-        ++ttw.plain;
-    } else if (won != kNone) {
-        ++ttw.composed;
+    if (!r.result && won != kNone) {
         r.result = won_res;
         r.plies = won;
         r.move = won_move;

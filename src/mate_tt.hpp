@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <xmmintrin.h>
 #include "backend.hpp"
 
 // Shared proof-signature helpers: both MCTSNode and mate_scout use these so
@@ -80,6 +81,11 @@ public:
     // Exact lookup by (key, proof_sig). Returns nullptr on miss.
     // Fast-path: single cache-line read, no writes, no locks.
     const MateTTEntry* lookup(uint64_t key, uint64_t proof_sig) const noexcept;
+
+    // Starts loading key's bucket, ahead of a lookup.
+    void prefetch(uint64_t key) const noexcept {
+        _mm_prefetch(reinterpret_cast<const char*>(&buckets_[bucket_index(key)]), _MM_HINT_T0);
+    }
 
     // Inspection lookup by key only (prefers a proven slot if both slots match key).
     const MateTTEntry* lookup_any(uint64_t key) const noexcept;
