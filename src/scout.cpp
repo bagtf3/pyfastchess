@@ -450,6 +450,8 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
     const int d_step = (lim.side != 0) ? 2 : 1;
     for (int d = d_start; d <= std::min(lim.plies, kMaxPly) && !s.out; d += d_step) {
         if (won != kNone && d >= won) break;  // nothing shorter is left
+        // the side known to be mated has no mate of its own
+        if (won != kNone && (d % 2 ? 1 : -1) != won_res) continue;
         const int len = d % 2 ? s.attack(0, d) : s.defend(0, d, b.in_check());
         if (!s.out) r.depth_done = d;
         if (len > d) {
@@ -465,6 +467,9 @@ ScoutResult mate_scout(const backend::Board& b, const ScoutLimits& lim,
         r.result = won_res;
         r.plies = won;
         r.move = won_move;
+        const int8_t v = (s.b.sideToMove() == chess::Color::WHITE) == (won_res > 0) ? 1 : -1;
+        tt->store_bounds(backend::Board::cache_key(s.b, s.repeats()), s.cur_proof_sig(),
+                         v, v, static_cast<int16_t>(won), won_move);
     }
     r.nodes = s.nodes;
     r.timed_out = s.out && s.nodes < s.budget;

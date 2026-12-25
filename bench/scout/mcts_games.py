@@ -3,6 +3,7 @@ one search per ply, the tree dropped and the MateTT kept between moves as in
 selfplay. CPU only: a stand-in for the network knows who won (WDL and MCH) and
 gives noisy priors, so every build sees the same games and evals.
 Usage: mcts_games.py <games.json> <shard> <shards> <out.json> [sims] [verify]
+verify = 1 replays every proof; long_ counts are mates over 9 plies.
 Uses the private build in build/pkg (see private_tests.py)."""
 import json
 import os
@@ -66,8 +67,9 @@ def search(tree, winner_white):
     forest.pop_tree(tree)
 
 
-def sound(b, uci_history, fen, root):
-    """Every defender reply played out in python-chess; None = gave up."""
+def sound(b, uci_history, fen, root, cap=100000):
+    """Every defender reply played out in python-chess; None = gave up after
+    cap moves."""
     from test_mate_scout import Verifier
     cb = chess.Board(fen)
     for u in uci_history:
@@ -81,7 +83,7 @@ def sound(b, uci_history, fen, root):
     push = v.push
 
     def capped(u):
-        if v.nodes > 20000:
+        if v.nodes > cap:
             raise Stop
         push(u)
 
@@ -93,7 +95,8 @@ def sound(b, uci_history, fen, root):
         return None
 
 
-rows, checks = [], {"sound": 0, "unsound": 0, "gave_up": 0}
+rows = []
+checks = {n + k: 0 for n in ("", "long_") for k in ("sound", "unsound", "gave_up")}
 t0 = time.time()
 for g in json.load(open(src))[shard::shards]:
     pf.priors_cache_clear()
@@ -114,12 +117,15 @@ for g in json.load(open(src))[shard::shards]:
         rows.append([g["id"], i, int(proven), int(r.end_plies) if proven else 0, int(r.N),
                      d["calls"], d["wins"] + d["losses"], d["ms"],
                      int(r.lo) * (1 if g["white_won"] else -1) if proven else 0])
-        if proven and do_verify and r.end_plies <= 13 and len(rows) % 3 == 0:
+        if proven and do_verify:
             vb = pf.Board(g["fen"])
             for u in g["moves"][:i]:
                 vb.push_uci(u)
             ok = sound(vb, g["moves"][:i], g["fen"], r)
-            checks["gave_up" if ok is None else "sound" if ok else "unsound"] += 1
+            verdict = "gave_up" if ok is None else "sound" if ok else "unsound"
+            checks[("long_" if r.end_plies > 9 else "") + verdict] += 1
+            if ok is False:
+                print("UNSOUND", g["id"], i, r.end_plies, flush=True)
         tree.advance_root(g["moves"][i])
         tree.reset_early_stop()
 json.dump({"rows": rows, "checks": checks, "s": time.time() - t0}, open(out, "w"))

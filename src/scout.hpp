@@ -34,7 +34,8 @@ struct ScoutResult {
     int depth_done = 0;     // highest iterative-deepening ply completed
     uint16_t move = 0;      // packed: the mating move, or the longest defence
     uint64_t nodes = 0;
-    bool timed_out = false;
+    bool timed_out = false; // the clock ended the search; result may still
+                            // hold a stored mate
 };
 
 class MateTT;

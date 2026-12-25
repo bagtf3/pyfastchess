@@ -288,6 +288,44 @@ def test_stored_mate_beyond_depth_is_used():
     assert r["result"] == -1 and r["plies"] == 2 and r["move"] == "a8b8"
 
 
+def test_stored_wins_need_every_reply():
+    """Stored mates after some replies are no proof while one reply is open;
+    after all of them they are, with the longest one's length."""
+    fen = "8/8/k4N2/2K5/8/8/8/1R6 b - - 16 82"
+    pb = pf.Board(fen)
+    replies = list(pb.legal_moves())
+    assert len(replies) == 2
+    for skip in [*replies, None]:
+        pf.mate_tt_clear()
+        lens = []
+        for u in replies:
+            if u != skip:
+                _, kid = boards(fen, [u])
+                lens.append(pf.mate_scout(kid, plies=5, side=1)["plies"])
+        r = pf.mate_scout(pb, plies=1)
+        if skip:
+            assert r["result"] == 0, skip
+        else:
+            assert r["result"] == -1 and r["plies"] == max(lens) + 1 == 6
+            e = pf.mate_tt_lookup(pb.cache_key())
+            assert e["lo"] == e["hi"] and e["end_plies"] == 6
+
+
+def test_two_sided_call_skips_the_beaten_side():
+    """With a stored win the two-sided call costs no more than the one-sided."""
+    pb = pf.Board(KC6.format(0))
+    nodes = {}
+    for side in (0, 1):
+        pf.mate_tt_clear()
+        pb.push_uci("c6b6")
+        assert pf.mate_scout(pb, plies=2, side=-1)["result"] == -1
+        pb.unmake()
+        r = pf.mate_scout(pb, plies=2, side=side)
+        assert r["result"] == 1 and r["plies"] == 3
+        nodes[side] = r["nodes"]
+    assert nodes[0] == nodes[1]
+
+
 def test_mate_tt_proof_sig_separates_histories():
     """Same board with different hmc / repetition history never shares MateTT proofs."""
     pf.mate_tt_clear()
