@@ -13,7 +13,7 @@ It is designed as a drop-in replacement for slower pure-Python libraries (like [
   - Generating legal moves
   - Pushing/popping moves
   - Accessing piece locations and bitboards
-  - Exporting tensor encodings (e.g. `planes_signed()`) for neural nets  
+  - Exporting tensor encodings (e.g. `encode("xc0-bpa")`, `lc0_features()`) for neural nets
 - Built with [pybind11](https://github.com/pybind/pybind11) and [scikit-build-core](https://scikit-build-core.readthedocs.io).
 
 ---
@@ -54,8 +54,8 @@ print("Legal moves:", b.legal_moves()[:10])
 b.push_uci("e2e4")
 b.push_uci("e7e5")
 
-planes = b.planes_signed(stm_pov=True)
-print(planes.shape)   # (6, 8, 8)
+row = b.encode("xc0-bpa")
+print(row.shape)      # (1349,) uint8
 ```
 
 ---
