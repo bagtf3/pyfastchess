@@ -61,3 +61,24 @@ def test_wdl_never_negative_when_decided(fen, batch):
     for cd in tree.root_child_details():
         if cd.n_done:
             assert min(cd.win, cd.draw, cd.loss) >= 0.0, cd.uci
+
+
+def test_collect_results_as_tuple_matches_fields():
+    import pyfastchess as fc
+    b = fc.Board(TACTICAL_FEN)
+    tree = fc.MCTSTree(b, dict(BASE, sims_max=200, sharp_boost=0.5,
+                               sharp_lo=0, sharp_hi=1000, sharp_M=10.0))
+    res = tree.collect_many_leaves(8, 1024)
+    expected = (
+        res.count_new, res.count_terminal, res.count_proven, res.count_cached,
+        res.total_must_visit, res.total_blocked,
+        res.total_skipped, res.total_pruned,
+        res.total_puct, res.total_penalty,
+        res.total_depth, res.total_sharp,
+        res.total_scout, res.total_scout_found,
+        res.total_scout_us, res.total_scout_nodes,
+        res.total_scout_depth, res.total_scout_hit_ply,
+        res.max_scout_hit_ply,
+    )
+    assert res.as_tuple() == expected
+    assert len(res.as_tuple()) == 19

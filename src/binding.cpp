@@ -983,7 +983,19 @@ PYBIND11_MODULE(_core, m) {
           .def_readonly("total_scout_nodes", &CollectResults::total_scout_nodes)
           .def_readonly("total_scout_depth", &CollectResults::total_scout_depth)
           .def_readonly("total_scout_hit_ply", &CollectResults::total_scout_hit_ply)
-          .def_readonly("max_scout_hit_ply", &CollectResults::max_scout_hit_ply);
+          .def_readonly("max_scout_hit_ply", &CollectResults::max_scout_hit_ply)
+          .def("as_tuple", [](const CollectResults& r) {
+               return py::make_tuple(
+                    r.count_new, r.count_terminal, r.count_proven, r.count_cached,
+                    r.total_must_visit, r.total_blocked,
+                    r.total_skipped, r.total_pruned,
+                    r.total_puct, r.total_penalty,
+                    r.total_depth, r.total_sharp,
+                    r.total_scout, r.total_scout_found,
+                    r.total_scout_us, r.total_scout_nodes,
+                    r.total_scout_depth, r.total_scout_hit_ply,
+                    r.max_scout_hit_ply);
+          }, "All 19 counters as one tuple in struct field order.");
 
 
      py::class_<MCTSForest>(m, "MCTSForest")

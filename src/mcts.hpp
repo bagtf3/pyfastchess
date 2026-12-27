@@ -78,16 +78,7 @@ struct CollectResults {
 //   capture/check child gets an additive prior bonus of
 //   sharp_boost * sharp * (1 - N/sharp_M) for N < sharp_M, where sharp is
 //   capture + check (0..2).
-// qmm: qmm_force sends the next visit at a node to its new Qmm leader whenever
-//   the leading move changes (a mate must-visit always takes priority).
-//   qmm_gate is the completed backups a non-terminal child needs to join its
-//   parent's Qmm (0 and 1 both mean 1).
-//   qmm_min_visits is the completed backups a node needs to track its own Qmm.
 // spans: EMA span N gives alpha = 2 / (N + 1).
-// vscale: scales network values at PUCT selection only (stored stats stay
-//   raw; terminals keep full strength). With vscale_gate_q > 0 it applies
-//   only while the root's raw |Q| is above vscale_gate_q, else selection
-//   runs at 1; 0 applies it always.
 // ctrl: the search controller (controller.hpp), at every CTRL_CHECK_EVERY
 //   root visits; needs a two-head model. Without it a search stops only at
 //   sims_max ("full"). sims_max is
@@ -890,7 +881,7 @@ private:
     // a lock (or sims_max): accept, extend once, or take the emergency extension
     void ctrl_lock(uint16_t leader, float qual, float q, float d);
     void ctrl_raise_sims_max(int extra);
-    // STM-POV root value from the raw WDL sums, so vscale never enters it
+    // STM-POV root value from the raw WDL sums
     void root_value_unscaled(float& q, float& d) const;
     void ctrl_trip(const char* reason, uint8_t rule);
 
