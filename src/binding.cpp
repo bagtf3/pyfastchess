@@ -837,9 +837,10 @@ PYBIND11_MODULE(_core, m) {
           .def("depth_stats",        &MCTSTree::depth_stats)
           .def("principal_variation", &MCTSTree::principal_variation,
                py::arg("max_len") = 24, py::arg("start_move") = "")
-          .def("proven_pv", [](const MCTSTree& self, int max_plies) {
+          .def("proven_pv", [](const MCTSTree& self, int max_plies,
+                               const std::string& first_move_uci) {
                py::list out;
-               for (const auto& st : self.proven_pv(max_plies)) {
+               for (const auto& st : self.proven_pv(max_plies, first_move_uci)) {
                     py::dict d;
                     d["uci"] = st.uci;
                     d["attacker"] = st.attacker;
@@ -851,9 +852,9 @@ PYBIND11_MODULE(_core, m) {
                     out.append(d);
                }
                return out;
-          }, py::arg("max_plies") = 64,
-             "Extract the proven-mate PV from root to checkmate using mate_tt "
-             "(with mate_scout fallback) and co-mating moves on attacker plies.")
+          }, py::arg("max_plies") = 64, py::arg("first_move_uci") = "",
+             "Extract the proven-mate PV from root to checkmate walking the "
+             "live tree first, then mate_tt and mate_scout fallback.")
           .def("advance_root", &MCTSTree::advance_root, py::arg("move_uci"),
                py::call_guard<py::gil_scoped_acquire>())
 
@@ -1318,7 +1319,7 @@ PYBIND11_MODULE(_core, m) {
                     out.append(d);
                }
                return out;
-          }, py::arg("board"), py::arg("winner_pov"), py::arg("max_plies") = 32,
+          }, py::arg("board"), py::arg("winner_pov"), py::arg("max_plies") = 64,
              py::arg("first_move_uci") = "",
              "Extract a proven-mate PV from board for winner_pov (+1 white, -1 black).");
 

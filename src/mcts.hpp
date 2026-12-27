@@ -578,7 +578,8 @@ struct ProvenPVStep {
 
 std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_pov,
                                             uint16_t first_move = 0,
-                                            int rem_est = 32, int max_plies = 64);
+                                            int rem_est = 32, int max_plies = 64,
+                                            const MCTSNode* start_node = nullptr);
 
 class MCTSTree {
 public:
@@ -669,7 +670,8 @@ public:
     std::vector<std::pair<std::string, int>> root_child_visits() const;
     std::pair<float,int> depth_stats() const;
     std::vector<PVItem> principal_variation(int max_len = 24, const std::string& start_move = "") const;
-    std::vector<ProvenPVStep> proven_pv(int max_plies = 64) const;
+    std::vector<ProvenPVStep> proven_pv(int max_plies = 64,
+                                        const std::string& first_move_uci = "") const;
 
     // Cache key for b: zobrist salted by repetition count and halfmove bucket
     // (Board::cache_key), so a repeated position gets its own NN eval instead

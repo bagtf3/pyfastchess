@@ -391,3 +391,37 @@ def test_mate_tt_works_when_scout_off():
     assert pf.mate_tt_stats()["proof_hits"] > hits0
     assert tree2.get_scout_stats()["calls"] == 0
     assert tree2.root().lo == tree2.root().hi == 1 and tree2.root().proof_move == "h1h8"
+
+
+def test_proven_pv_walks_live_tree_and_first_move_override():
+    """proven_pv walks the live MCTS tree even with a cleared MateTT, and
+    accepts first_move_uci for an alternate move (e.g. a losing defender move)."""
+    params = dict(c_puct=2.0, sims_max=400, dirichlet_eps=0.0,
+                  sticky_bounds=True, scout_mch_gate=0.0, scout_plies=2)
+    # KC6: white mates in 2 (3 plies), proven by MCTS backup on top of 2-ply scout
+    fen = KC6.format(0)
+    tree = run_search(fen, params)
+    assert tree.root().lo == tree.root().hi == 1
+    # Clear MateTT completely so extraction relies on the live tree
+    pf.mate_tt_clear()
+    pv = tree.proven_pv(64)
+    assert len(pv) == 3 and pv[0]["uci"] == tree.root().proof_move
+    b = pf.Board(fen)
+    for st in pv:
+        b.push_uci(st["uci"])
+    assert b.is_game_over()[0] == "checkmate"
+
+    # Losing defender position (after c6b6, black has multiple legal moves, all losing)
+    b2 = pf.Board(fen)
+    b2.push_uci("c6b6")
+    t2 = run_search(b2.fen(), params)
+    assert t2.root().lo == t2.root().hi == 1
+    lms = b2.legal_moves()
+    alt = next((m for m in lms if m != t2.root().proof_move), lms[0])
+    pf.mate_tt_clear()
+    pv_alt = t2.proven_pv(64, alt)
+    assert len(pv_alt) >= 2 and pv_alt[0]["uci"] == alt
+    b_chk = pf.Board(b2.fen())
+    for st in pv_alt:
+        b_chk.push_uci(st["uci"])
+    assert b_chk.is_game_over()[0] == "checkmate"

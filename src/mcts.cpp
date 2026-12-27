@@ -1893,13 +1893,16 @@ std::pair<float,int> MCTSTree::depth_stats() const {
 
 std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_pov,
                                             uint16_t first_move, int rem_est,
-                                            int max_plies) {
+                                            int max_plies,
+                                            const MCTSNode* start_node) {
     std::vector<ProvenPVStep> out;
     if (winner_pov != 1 && winner_pov != -1) return out;
     const int8_t winner = static_cast<int8_t>(winner_pov);
     backend::Board walk = b;
     uint64_t ws = compute_window_sum(walk);
     int rem = std::max(1, rem_est);
+    const MCTSNode* cur = start_node;
+    int64_t scout_budget_us = 2000000;  // 2s total fallback across the whole PV
 
     for (int step = 0; step < max_plies; ++step) {
         const backend::TerminalOrMoves tom = walk.terminal_or_legal_moves();
@@ -1908,6 +1911,35 @@ std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_
         const bool is_atk = (walk.white_to_move() ? 1 : -1) == winner;
         uint16_t mv = (step == 0) ? first_move : 0;
 
+        if (step == 0 && mv != 0 && cur != nullptr) {
+            for (const auto& c : cur->ordered_children) {
+                if (c.packed_move == mv && c.s.is_proven() && c.s.lo() == winner) {
+                    rem = std::max(1, 1 + static_cast<int>(c.s.end_plies));
+                    break;
+                }
+            }
+        }
+        if (mv == 0 && cur != nullptr && cur->is_proven() && cur->s->lo() == winner) {
+            if (cur->proof_move != 0) {
+                mv = cur->proof_move;
+                rem = std::max(1, static_cast<int>(cur->s->end_plies));
+            } else if (!cur->ordered_children.empty()) {
+                uint16_t best_mv = 0;
+                int best_ep = is_atk ? 1000000 : -1;
+                for (const auto& c : cur->ordered_children) {
+                    if (!c.s.is_proven() || c.s.lo() != winner) continue;
+                    const int ep = std::max(0, static_cast<int>(c.s.end_plies));
+                    if (is_atk ? (ep < best_ep) : (ep > best_ep)) {
+                        best_ep = ep;
+                        best_mv = c.packed_move;
+                    }
+                }
+                if (best_mv != 0) {
+                    mv = best_mv;
+                    rem = std::max(1, 1 + best_ep);
+                }
+            }
+        }
         if (mv == 0) {
             const uint64_t key = walk.cache_key(tom.rep);
             const uint64_t sig = compute_proof_sig(
@@ -1919,14 +1951,18 @@ std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_
                 }
             }
         }
-        if (mv == 0) {
+        if (mv == 0 && scout_budget_us > 0) {
             ScoutLimits slim;
-            slim.nodes = 50000;
-            slim.plies = std::min(32, std::max(2, rem + 2));
-            slim.time_us = 2000;
+            slim.nodes = 0;  // no node cap; bounded by remaining time budget
+            slim.plies = std::min(max_plies, std::max(4, rem + 4));
+            slim.time_us = static_cast<int>(scout_budget_us);
             slim.side = is_atk ? 1 : -1;
+            const auto t0 = std::chrono::steady_clock::now();
             const ScoutResult sr = mate_scout(walk, slim, &mate_tt(), ws);
-            if (sr.result != 0 && sr.move != 0) {
+            const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            scout_budget_us = std::max<int64_t>(0, scout_budget_us - dt_us);
+            if (sr.result == (is_atk ? 1 : -1) && sr.move != 0) {
                 mv = sr.move;
                 rem = std::max(1, sr.plies);
             }
@@ -1946,26 +1982,39 @@ std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_
 
         if (is_atk) {
             for (const chess::Move lm : tom.moves) {
+                int mate_plies = 0;
+                if (cur != nullptr) {
+                    for (const auto& c : cur->ordered_children) {
+                        if (c.packed_move == lm.move() && c.s.is_proven()
+                            && c.s.lo() == winner) {
+                            mate_plies = 1 + std::max(0, static_cast<int>(c.s.end_plies));
+                            break;
+                        }
+                    }
+                }
                 const uint64_t prev_ws = ws;
                 const uint64_t ph = walk.hash();
                 walk.push_packed(lm.move());
                 const uint64_t cws = (walk.halfmove_clock() == 0)
                     ? 0ULL : (prev_ws + mix64(ph));
-                int mate_plies = 0;
+                int tt_plies = 0;
                 const backend::TerminalOrMoves ctom = walk.terminal_or_legal_moves();
                 if (ctom.terminal_value && *ctom.terminal_value != 0.0f) {
-                    mate_plies = 1;
+                    tt_plies = 1;
                 } else if (!ctom.terminal_value) {
                     const uint64_t ckey = walk.cache_key(ctom.rep);
                     const uint64_t csig = compute_proof_sig(
                         cws, static_cast<uint8_t>(walk.halfmove_clock()));
                     if (const MateTTEntry* ce = mate_tt().lookup(ckey, csig)) {
                         if (ce->is_proven() && ce->lo == winner) {
-                            mate_plies = 1 + std::max(0, static_cast<int>(ce->end_plies));
+                            tt_plies = 1 + std::max(0, static_cast<int>(ce->end_plies));
                         }
                     }
                 }
                 walk.unmake();
+                if (tt_plies > 0 && (mate_plies == 0 || tt_plies < mate_plies)) {
+                    mate_plies = tt_plies;
+                }
                 if (mate_plies == 0 && lm.move() == mv) {
                     mate_plies = std::max(1, rem);
                 }
@@ -1976,6 +2025,16 @@ std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_
             }
         }
 
+        if (cur != nullptr) {
+            const MCTSNode* next = nullptr;
+            for (const auto& c : cur->ordered_children) {
+                if (c.packed_move == mv) {
+                    next = cur->kid(c);
+                    break;
+                }
+            }
+            cur = next;
+        }
         const uint64_t ph = walk.hash();
         walk.push_packed(mv);
         ws = (walk.halfmove_clock() == 0) ? 0ULL : (ws + mix64(ph));
@@ -1985,14 +2044,27 @@ std::vector<ProvenPVStep> extract_proven_pv(const backend::Board& b, int winner_
     return out;
 }
 
-std::vector<ProvenPVStep> MCTSTree::proven_pv(int max_plies) const {
-    if (!root_ || !root_->is_proven() || root_->s->lo() == 0 || root_->proof_move == 0) {
+std::vector<ProvenPVStep> MCTSTree::proven_pv(int max_plies,
+                                              const std::string& first_move_uci) const {
+    if (!root_ || !root_->is_proven() || root_->s->lo() == 0) {
         return {};
+    }
+    uint16_t start_mv = root_->proof_move;
+    if (!first_move_uci.empty()) {
+        start_mv = 0;
+        const auto tom = root_board_.terminal_or_legal_moves();
+        for (const chess::Move lm : tom.moves) {
+            if (backend::Board::uci_from_packed(lm.move()) == first_move_uci) {
+                start_mv = lm.move();
+                break;
+            }
+        }
+        if (start_mv == 0) return {};
     }
     return extract_proven_pv(
         root_board_, static_cast<int>(root_->s->lo()),
-        root_->proof_move, std::max(1, static_cast<int>(root_->s->end_plies)),
-        max_plies);
+        start_mv, std::max(1, static_cast<int>(root_->s->end_plies)),
+        max_plies, root_);
 }
 
 std::vector<PVItem> MCTSTree::principal_variation(int max_len, const std::string& start_move) const {
