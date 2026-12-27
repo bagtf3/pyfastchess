@@ -1137,7 +1137,7 @@ void MCTSTree::back_up_along_path(MCTSNode* leaf, WDL wdl, float mch_white) {
             update_visit_share(rs, p->visit_count() - 1, true);
         }
 
-        if (is_terminal) {
+        if (is_terminal && params_.mate_lock) {
             const bool stm_wins = (pov * v_scalar > 0.0f);
             if (stm_wins) {
                 p->set_must_visit_packed(n->packed_from_parent);

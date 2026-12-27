@@ -110,6 +110,9 @@ struct CollectResults {
 //   selection skips proven-lost children, and a proven root plays and sends
 //   every visit to its proof_move; the stop rules still end the search.
 //   Bounds and proof moves are tracked, and cached, either way.
+// mate_lock: on a terminal win/loss backup, force a revisit to the winning
+//   child (must_visit) and apply a decaying selection penalty to a losing
+//   child. False disables both.
 // scout: the mate scout (scout.hpp) is on when scout_plies > 0 (0 = off;
 //   mate_tt() still stores and loads sticky bounds when off). It runs once on
 //   a fresh leaf whose parent's |mch| is at least scout_mch_gate (default
@@ -166,6 +169,7 @@ struct CollectResults {
     X(bool,  ctrl_record,              false)                               \
     X(bool,  checkin_break,            false)                               \
     X(bool,  sticky_bounds,            false)                               \
+    X(bool,  mate_lock,                true)                                \
     X(float, mch_lambda,               1.0f)                                \
     X(float, scout_mch_gate,           0.12f)                               \
     X(int,   scout_nodes,              0)                                   \

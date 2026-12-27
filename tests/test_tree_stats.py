@@ -82,3 +82,33 @@ def test_collect_results_as_tuple_matches_fields():
     )
     assert res.as_tuple() == expected
     assert len(res.as_tuple()) == 19
+
+
+def test_mate_lock_toggle_disables_must_visit_and_penalty():
+    import pyfastchess as fc
+    # Mate-in-2 position where terminal backups trigger both must_visit and penalty
+    fen = "k7/8/2K5/8/8/8/8/7R w - - 0 1"
+    for mate_lock in (True, False):
+        fc.priors_cache_clear()
+        fc.raw_cache_clear()
+        fc.mate_tt_clear()
+        b = fc.Board(fen)
+        tree = fc.MCTSTree(b, dict(BASE, sims_max=300, mate_lock=mate_lock))
+        forest = fc.MCTSForest()
+        forest.add_tree(tree)
+        mv = pen = 0
+        for _ in range(80):
+            res = tree.collect_many_leaves(8, 1024)
+            mv += res.total_must_visit
+            pen += res.total_penalty
+            keys, enc = forest.get_all_leaf_rows()
+            if len(keys):
+                pol, wdl = one_sided_infer(keys, enc)
+                fc.raw_cache_bulk_insert_np(keys, wdl, pol)
+                forest.resolve_all_inflight()
+            if tree.root().N >= 300:
+                break
+        if mate_lock:
+            assert mv > 0 or pen > 0
+        else:
+            assert mv == 0 and pen == 0
