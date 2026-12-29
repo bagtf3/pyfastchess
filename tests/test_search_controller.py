@@ -22,8 +22,8 @@ from search_harness import (GOLDEN_CASES, MID_FEN, START_FEN, hashed_infer,  # n
 
 CTRL_DIR = os.environ.get(
     "PYFASTCHESS_CTRL_DIR",
-    "D:/Data/chessbot_data/experiments/collections/ctrl_collect_150k_20261115_104609/"
-    "controller_M_two_head_1024_noqmm.ctrl")
+    "D:/Data/chessbot_data/experiments/collections/ctrl_selfplay_m137_20261228/"
+    "controller_M_two_head_1024_log.ctrl")
 GOLDEN = os.path.join(os.path.dirname(__file__), "data", "golden_search.json")
 
 pytestmark = pytest.mark.skipif(not os.path.isdir(CTRL_DIR), reason="no exported controller")

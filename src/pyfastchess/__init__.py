@@ -81,6 +81,7 @@ def load_search_controller(ctrl_dir):
     with open(os.path.join(ctrl_dir, "meta.json")) as f:
         meta = json.load(f)
     want = {"check_every": CTRL_CHECK_EVERY,
+            "feature_version": CTRL_FEATURE_VERSION,
             "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES)}
     for key, value in want.items():
         if meta.get(key) != value:

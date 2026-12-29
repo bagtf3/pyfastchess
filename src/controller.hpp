@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-constexpr const char* CTRL_FEATURE_VERSION = "context48-v1/checkin64-v3";
+constexpr const char* CTRL_FEATURE_VERSION = "context48-v1/checkin64-v4";
 constexpr int CTRL_CHECK_EVERY = 100;   // root visits between check-ins, as trained
 constexpr int CTRL_WIDTH = 128;
 
