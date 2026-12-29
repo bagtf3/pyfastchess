@@ -276,7 +276,12 @@ def test_inherited_root_check_ins_follow_root_visits():
     rec = tree.get_ctrl_record()
     first = (inherited // 100 + 1) * 100
     assert rec["root_n"][0] == first
-    assert np.isclose(float(rec["features"][0, 0]), first / 100 / 40, atol=1e-3)
+    # v4 log1p check-in count and leader_run / checkins fraction
+    for k, rn in enumerate(rec["root_n"]):
+        expected_ck = min(np.log1p((rn / 100) / 40.0), 3.0)
+        assert np.isclose(float(rec["features"][k, 0]), expected_ck, atol=5e-4)
+        lr = float(rec["features"][k, 50])
+        assert 0.0 < lr <= 1.0 + 1e-6
 
 
 def test_validation_errors(tmp_path):
@@ -289,6 +294,13 @@ def test_validation_errors(tmp_path):
     (bad / "meta.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match="checkin_names"):
         pf.load_search_controller(str(bad))
+    bad_ver = tmp_path / "bad_ver.ctrl"
+    shutil.copytree(CTRL_DIR, bad_ver)
+    m2 = json.loads((bad_ver / "meta.json").read_text())
+    m2["feature_version"] = "context48-v1/checkin64-v3"
+    (bad_ver / "meta.json").write_text(json.dumps(m2))
+    with pytest.raises(ValueError, match="feature_version"):
+        pf.load_search_controller(str(bad_ver))
 
 
 def test_ctrl_enable_without_a_model_is_refused():
