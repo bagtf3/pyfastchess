@@ -171,9 +171,23 @@ def test_root_checkpoint_writes_and_expands():
 
 
 def test_interior_writes_and_stats():
+    """Root children check in on the same schedule as the root: each one past
+    S holds its own last checkpoint, and at least one wrote a pack."""
     tree = run_search(MID_FEN, dict(ON, sims_max=4000), batch=1)
     checks, writes, clears = tree.cache_priors_stats()
-    assert checks > 1 and writes + clears <= checks
+    assert writes > 0 and writes + clears <= checks
+    b = pf.Board(MID_FEN)
+    kids, packs = 0, 0
+    for d in tree.root_child_details():
+        if not 200 <= d.n_done < 1000:
+            continue
+        c = b.clone()
+        c.push_uci(d.uci)
+        prior_n, top = pf.priors_cache_override(c.hash())
+        assert prior_n == d.n_done // 100 * 100, d.uci
+        kids += 1
+        packs += bool(top)
+    assert kids >= 2 and packs >= 1
 
 
 def test_off_is_silent():

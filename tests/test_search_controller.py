@@ -42,9 +42,24 @@ def model():
     return pf.load_search_controller(CTRL_DIR)
 
 
-def search(fen=MID_FEN, **over):
+def search(fen=MID_FEN, infer=hashed_infer, **over):
     params = dict(CTRL, **over)
-    return run_search(fen, params), params
+    return run_search(fen, params, infer=infer), params
+
+
+# MID_FEN with a root policy that puts nearly all its mass on one move, so
+# visits pile onto it and the lock fires well before sims_max
+DOMINANT = "e1e2"
+
+
+def dominant_infer(keys_np, enc_np):
+    b = pf.Board(MID_FEN)
+    root_key, idx = int(b.cache_key()), int(b.moves_to_indices([DOMINANT])[0])
+    pol, wdl = hashed_infer(keys_np, enc_np)
+    for i, k in enumerate(np.asarray(keys_np).tolist()):
+        if int(k) == root_key:
+            pol[i, idx] = 12.0
+    return pol, wdl
 
 
 def rules(tree):
@@ -139,11 +154,12 @@ def test_sims_max_rounds_up_to_a_check_in_and_the_earliest_stop():
 
 
 def test_lock_is_accepted_and_exact():
-    tree, p = search(sims_max=4000)
+    tree, p = search(infer=dominant_infer, sims_max=4000, pruning_factor=1.0)
     n = tree.root().N
-    assert tree.es_stop_reason == "lock" and n % 100 == 0 and n <= p["sims_max"]
+    assert tree.es_stop_reason == "lock" and n % 100 == 0 and n < p["sims_max"]
     d = tree.root_child_details()
-    assert d[0].N - d[1].N > p["sims_max"] - n or n == p["sims_max"]
+    assert d[0].uci == DOMINANT
+    assert d[0].N - d[1].N > p["sims_max"] - n
 
 
 def test_check_in_at_sims_max_is_a_lock_decision():
@@ -218,13 +234,16 @@ def test_rebuild_at_lock():
 
 
 def test_lock_follows_root_pruning():
-    tree, p = search(sims_max=4000, pruning_factor=1.5)
+    """Pruning shrinks the lead a lock needs, so it locks sooner, at a lead
+    the unpruned rule would not accept."""
+    plain, p = search(infer=dominant_infer, sims_max=4000, pruning_factor=1.0)
+    tree, _ = search(infer=dominant_infer, sims_max=4000, pruning_factor=1.5)
     n = tree.root().N
-    assert tree.es_stop_reason == "lock"
+    assert tree.es_stop_reason == plain.es_stop_reason == "lock"
+    assert n < plain.root().N < p["sims_max"]
     d = tree.root_child_details()
-    remaining = max(10, p["sims_max"] - n)
-    slack = remaining if remaining < 100 else remaining / 1.5
-    assert d[0].N - d[1].N > slack or n == p["sims_max"]
+    remaining = p["sims_max"] - n
+    assert remaining / 1.5 < d[0].N - d[1].N <= remaining
 
 
 def test_one_leader_everywhere():
@@ -266,16 +285,18 @@ def test_checkin_break_never_runs_past_a_check_in():
     assert landed == tree.root().N // 100
 
 
-def test_inherited_root_check_ins_follow_root_visits():
+def test_check_ins_start_over_after_advance_root():
+    """advance_root starts a fresh root, so the next move's check-ins count
+    from zero again."""
     tree, _ = search(sims_max=900)
     tree.advance_root(tree.best()[0])
-    inherited = tree.root().N
-    tree.set_params(sims_max=inherited + 500)
+    assert tree.root().N == 0
+    tree.set_params(sims_max=500)
     tree.reset_early_stop()
     tree = run_search(None, None, tree=tree)
     rec = tree.get_ctrl_record()
-    first = (inherited // 100 + 1) * 100
-    assert rec["root_n"][0] == first
+    assert len(rec["root_n"]) > 0
+    assert list(rec["root_n"]) == [100 * (i + 1) for i in range(len(rec["root_n"]))]
     # v4 log1p check-in count and leader_run / checkins fraction
     for k, rn in enumerate(rec["root_n"]):
         expected_ck = min(np.log1p((rn / 100) / 40.0), 3.0)

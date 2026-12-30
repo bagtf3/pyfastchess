@@ -110,12 +110,8 @@ def test_black_to_move_orientation_frozen_across_frames():
 
     # frame0 (current, after e2e4): the e4 pawn is "them" (white), and must appear
     # at the SAME square as in frame1's convention (orientation frozen, not re-flipped)
+    # e4 is square 28; flipped for black to move, 28 ^ 56 = 36
     them_pawn_sq_frame0 = int(np.nonzero(frames[0] == HT_THEM_BASE + 1)[0][0])
-    empty_sq_where_pawn_was = 8 + 4  # e2 in row1 (us pawn rank) before the push... n/a for them
-    # simplest robust check: the them-pawn square in frame0 should be empty or PAD in frame1
-    # is not meaningful (frame1 predates the move); instead assert internal consistency:
-    # the SAME square convention: e4 real square = rank4,file e = idx 3*8+4=28; STM=black
-    # -> flip: 28^56 = 36
     assert them_pawn_sq_frame0 == 36
 
 

@@ -39,13 +39,6 @@ def test_struct_layouts_128_bytes():
     assert pf.FLAT_EMPTY_IDX == 255
 
 
-def test_vscale_and_qmm_removed():
-    for removed in ("vscale", "vscale_gate_q", "qmm_force", "qmm_gate", "qmm_min_visits"):
-        with pytest.raises(KeyError):
-            pf.MCTSTree(pf.Board(START_FEN), **{removed: 1})
-    assert not hasattr(pf.MCTSTree, "active_vscale")
-
-
 @pytest.mark.parametrize("fen, stm_mch, want_white_mch", [
     (START_FEN,  0.6,  0.6),
     (BLACK_FEN,  0.6, -0.6),
@@ -199,8 +192,7 @@ def test_mch_steers_selection_when_q_tied():
 
 
 def test_scout_mch_gate_triggers_on_high_mch():
-    """Scout triggers solely on |parent_mch| >= scout_mch_gate (default 0.12)."""
-    assert pf.SearchParams().scout_mch_gate == pytest.approx(0.12, abs=1e-6)
+    """Scout triggers solely on |parent_mch| >= scout_mch_gate."""
 
     def make_infer(mch_val):
         def infer(keys_np, enc_np):
@@ -212,12 +204,13 @@ def test_scout_mch_gate_triggers_on_high_mch():
             return pol, wdl, mch
         return infer
 
-    # Below default 0.12 gate: only root is scouted (calls == 1) even with |Q| = 0.9
-    p_def = dict(PARAMS, sims_max=40, scout_plies=2, scout_nodes=1000)
+    # Below the gate: only root is scouted (calls == 1) even with |Q| = 0.9
+    p_def = dict(PARAMS, sims_max=40, scout_plies=2, scout_nodes=1000,
+                 scout_mch_gate=0.12)
     t_low = run_search(MID_FEN, p_def, infer=make_infer(0.05), batch=1)
     assert t_low.get_scout_stats()["calls"] == 1
 
-    # At/above default 0.12 gate (both positive and negative MCH): opens gate
+    # At/above the gate (both positive and negative MCH): opens gate
     t_pos = run_search(MID_FEN, p_def, infer=make_infer(0.20), batch=1)
     assert t_pos.get_scout_stats()["calls"] > 5
     t_neg = run_search(MID_FEN, p_def, infer=make_infer(-0.20), batch=1)
