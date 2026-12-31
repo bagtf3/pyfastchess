@@ -2165,9 +2165,10 @@ namespace {
 // Q gaps, tuned on real-NN check-ins
 constexpr float CK_CHECKIN = 40.0f;
 constexpr float CK_PRIOR_RANK = 10.0f;
-// log1p(checkins / CK_CHECKIN) is capped here so long searches (validation /
-// TCEC) never blow out the controller's input scale
-constexpr float CK_LOG_COUNT_CAP = 3.0f;
+constexpr float CK_LEADER_RUN = 25.0f;
+// check-in number and leader run grow with the search; their own clip
+// keeps a full range out to long searches
+constexpr float CK_COUNT_CLIP = 8.0f;
 constexpr float CK_LEADER_CHANGES = 5.0f;
 constexpr float CK_LEADER_UNIQUE = 4.0f;
 constexpr float CK_EFF_VISITED = 8.0f;
@@ -2218,8 +2219,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
         visited += cn > 0;
     }
 
-    const float n_checkins = static_cast<float>(ctrl_.checkins + 1);
-    f[0] = std::min(std::log1p(n_checkins / CK_CHECKIN), CK_LOG_COUNT_CAP);
+    f[0] = (ctrl_.checkins + 1) / CK_CHECKIN;
     const float backed = r->s->p_win() + r->s->p_draw() + r->s->p_loss();
     if (backed > 0.0f) {
         f[1] = (white ? r->s->p_win() : r->s->p_loss()) / backed;
@@ -2291,7 +2291,7 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
         best_qema = std::max(best_qema, qema[s]);
     }
     float* lead = &f[base];
-    lead[0] = static_cast<float>(step.run) / n_checkins;
+    lead[0] = step.run / CK_LEADER_RUN;
     lead[1] = (q[0] - q[1]) * CK_Q_GAP2;
     lead[2] = (q[0] - best_q) * CK_Q_GAP;
     lead[3] = (q[0] - qema[0]) * CK_Q_GAP;
@@ -2333,8 +2333,8 @@ CheckInFeatures MCTSTree::build_check_in_features(LeaderStep& step) const {
     dist[2] = static_cast<float>(visited) / n;
     for (float& x : f)
         x = std::clamp(x, -backend::FEATURE_CLIP, backend::FEATURE_CLIP);
-    f[0] = std::min(std::log1p(n_checkins / CK_CHECKIN), CK_LOG_COUNT_CAP);
-    lead[0] = static_cast<float>(step.run) / n_checkins;
+    f[0] = std::min((ctrl_.checkins + 1) / CK_CHECKIN, CK_COUNT_CLIP);
+    lead[0] = std::min(step.run / CK_LEADER_RUN, CK_COUNT_CLIP);
     return f;
 }
 

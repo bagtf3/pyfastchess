@@ -81,12 +81,15 @@ def load_search_controller(ctrl_dir):
     with open(os.path.join(ctrl_dir, "meta.json")) as f:
         meta = json.load(f)
     want = {"check_every": CTRL_CHECK_EVERY,
-            "feature_version": CTRL_FEATURE_VERSION,
             "context_names": list(NN_FEATURE_NAMES) + list(BOARD_FEATURE_NAMES)}
     for key, value in want.items():
         if meta.get(key) != value:
             raise ValueError(f"search controller {ctrl_dir}: {key} does not match this "
                              f"build ({meta.get(key)!r} vs {value!r})")
+    allowed_versions = ("context48-v1/checkin64-v2", CTRL_FEATURE_VERSION)
+    if meta.get("feature_version") not in allowed_versions:
+        raise ValueError(f"search controller {ctrl_dir}: feature_version does not match this "
+                         f"build ({meta.get('feature_version')!r} not in {allowed_versions!r})")
     built = list(CHECK_IN_FEATURE_NAMES)
     names = meta.get("checkin_names") or []
     missing = [n for n in names if n not in built]
