@@ -78,7 +78,9 @@ struct CollectResults {
 //   capture/check child gets an additive prior bonus of
 //   sharp_boost * sharp * (1 - N/sharp_M) for N < sharp_M, where sharp is
 //   capture + check (0..2).
-// spans: EMA span N gives alpha = 2 / (N + 1).
+// spans: EMA span N gives alpha = 2 / (N + 1). recent_visits_span is the
+//   visit_share EMA's.
+// contempt_min_completed: root results before contempt latches.
 // ctrl: the search controller (controller.hpp), at every CTRL_CHECK_EVERY
 //   root visits; needs a two-head model. Without it a search stops only at
 //   sims_max ("full"). sims_max is
