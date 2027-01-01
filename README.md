@@ -2,7 +2,7 @@
 
 `pyfastchess` is a Python package that provides **fast chess move generation and board state utilities** via a C++ backend with [pybind11](https://github.com/pybind/pybind11).  
 
-It is designed as a drop-in replacement for slower pure-Python libraries (like [`python-chess`](https://github.com/niklasf/python-chess)) when you need blazing-fast move generation or efficient tensor encodings for machine learning.
+It also implements the native MCTS search, inference caches, mate scout and learned search controller used by Xerces.
 
 ---
 
@@ -21,9 +21,8 @@ It is designed as a drop-in replacement for slower pure-Python libraries (like [
 ## 📦 Installation
 
 ```bash
-git clone https://github.com/yourname/pyfastchess.git
+git clone https://github.com/bagtf3/pyfastchess.git
 cd pyfastchess
-pip install -e .
 ```
 
 The search controller runs on ONNX Runtime's C++ API. The build expects the
@@ -34,6 +33,8 @@ mkdir -p third_party && cd third_party
 curl -L -o ort.zip https://github.com/microsoft/onnxruntime/releases/download/v1.18.0/onnxruntime-win-x64-1.18.0.zip
 unzip ort.zip && mv onnxruntime-win-x64-1.18.0 onnxruntime && rm ort.zip
 ```
+
+After the dependency is present, run `pip install -e .` from the repository root. See `CMakeLists.txt` for build requirements.
 
 `onnxruntime.dll` is installed next to `_core`, and `pyfastchess/__init__.py`
 adds that directory to the DLL search path before importing `_core`.
@@ -55,10 +56,17 @@ b.push_uci("e2e4")
 b.push_uci("e7e5")
 
 row = b.encode("xc0-bpa")
-print(row.shape)      # (1349,) uint8
+print(row.shape)      # uint8; schema in src/backend.hpp
 ```
 
 ---
+
+## Search configuration
+
+Native defaults and controller settings live in [src/mcts.hpp](src/mcts.hpp)
+(`SEARCH_PARAMS`). Controller feature compatibility and check-in interval
+are defined in [src/controller.hpp](src/controller.hpp). Xerces applies its
+run configuration and per-move overrides on top of the native defaults.
 
 ## 📜 License
 
