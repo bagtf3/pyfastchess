@@ -91,21 +91,22 @@ struct CollectResults {
 //   - lock: visit dominance by root pruning's own rule (prune_slack): the
 //     runner-up is further behind than pruning lets it catch up, always true
 //     at sims_max unless the two are tied. A lock is rejected when D <
-//     ctrl_ext_d_max and quality < ctrl_ext_q0 - max(0, |Q| -
-//     ctrl_ext_absq0) * ctrl_ext_slope (|Q|, D: the root's unscaled search
-//     value). On the first rejection of a tree, with a rebuild left
-//     (ctrl_ext_rebuilds per move), the search stops with "rebuild": the
-//     caller calls rebuild_root, which starts the move over on the cache as
-//     the first tree left it. With ctrl_rebuild_lock, an accepted lock
-//     rebuilds too. A tree still running at ctrl_rebuild_deadline root visits
-//     (0 = no deadline) with a rebuild left rebuilds the same way. Else,
-//     with an extension left (ctrl_ext_max per move), sims_max rises by
-//     ctrl_ext_sims (0 = never) and the ctrl streak restarts. Otherwise it
-//     stops. The leader at the first rejected lock is kept in the summary,
-//     and the leader the first rebuild threw away in rebuild_track. An
-//     extension lowers pruning_factor to ctrl_ext_pruning (when pruning is
-//     on and set higher) so the extra sims reach more candidates; the next
-//     reset_early_stop puts the move's own value back.
+//     ctrl_ext_d_max and quality < ctrl_ext_q0[n] - max(0, |Q| -
+//     ctrl_ext_absq0) * ctrl_ext_slope (n: extensions used so far this move;
+//     |Q|, D: the root's unscaled search value). With no entry left nothing
+//     is rejected, so the list's length caps the extensions and an empty
+//     list never extends. On the first rejection of a tree, with a
+//     rebuild left (ctrl_ext_rebuilds per move), the search stops with
+//     "rebuild": the caller calls rebuild_root, which starts the move over on
+//     the cache as the first tree left it. With ctrl_rebuild_lock, an accepted
+//     lock rebuilds too. A tree still running at ctrl_rebuild_deadline root
+//     visits (0 = no deadline) with a rebuild left rebuilds the same way.
+//     Else, sims_max rises by ctrl_ext_sims (0 = never) and the ctrl streak
+//     restarts. An accepted lock stops. The leader at the first rejected lock
+//     is kept in the summary, and the leader the first rebuild threw away in
+//     rebuild_track. An extension lowers pruning_factor to ctrl_ext_pruning
+//     (when pruning is on and set higher) so the extra sims reach more
+//     candidates; the next reset_early_stop puts the move's own value back.
 //   ctrl_record keeps every check-in for get_ctrl_record; checkin_break makes
 //   collect_many_leaves return at each check-in.
 // sticky_bounds: a proven node (lo == hi) is an exact leaf below the root,
@@ -158,13 +159,13 @@ struct CollectResults {
     X(float, ctrl_s_thresh,            0.95f)                               \
     X(float, ctrl_q_thresh,            0.98f)                               \
     X(int,   ctrl_agree_consec,        2)                                   \
-    X(int,   ctrl_ext_max,             2)                                   \
     X(int,   ctrl_ext_rebuilds,        0)                                   \
     X(int,   ctrl_rebuild_deadline,    800)                                 \
     X(bool,  ctrl_rebuild_lock,        false)                               \
     X(int,   ctrl_ext_sims,            2000)                                \
     X(float, ctrl_ext_d_max,           0.9f)                                \
-    X(float, ctrl_ext_q0,              0.7f)                                \
+    X(std::vector<float>, ctrl_ext_q0,                                      \
+      (std::vector<float>{0.7f, 0.7f}))                                     \
     X(float, ctrl_ext_absq0,           0.6f)                                \
     X(float, ctrl_ext_slope,           0.6666667f)                          \
     X(float, ctrl_ext_pruning,         0.5f)                                \

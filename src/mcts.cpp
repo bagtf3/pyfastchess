@@ -525,12 +525,12 @@ void MCTSTree::apply_params(const SearchParams& p) {
         if (!controller_two_head())
             throw std::invalid_argument(
                 "search params: the controller rules need a two-head model (stability)");
-        if (p.ctrl_agree_consec < 1 || p.ctrl_min_stop < 1 || p.ctrl_ext_max < 0 ||
+        if (p.ctrl_agree_consec < 1 || p.ctrl_min_stop < 1 ||
             p.ctrl_ext_sims < 0 || p.ctrl_ext_rebuilds < 0 ||
             p.ctrl_rebuild_deadline < 0)
             throw std::invalid_argument(
                 "search params: ctrl_agree_consec and ctrl_min_stop must be >= 1, "
-                "ctrl_ext_max, ctrl_ext_sims, ctrl_ext_rebuilds and "
+                "ctrl_ext_sims, ctrl_ext_rebuilds and "
                 "ctrl_rebuild_deadline >= 0");
     }
 
@@ -2431,16 +2431,19 @@ void MCTSTree::ctrl_raise_sims_max(int extra) {
 }
 
 void MCTSTree::ctrl_lock(uint16_t leader, float qual, float q, float d) {
-    const float bar = params_.ctrl_ext_q0 -
+    // one quality bar per extension; past the last one every lock is accepted
+    const auto& q0 = params_.ctrl_ext_q0;
+    const float drop =
         std::max(0.0f, std::fabs(q) - params_.ctrl_ext_absq0) * params_.ctrl_ext_slope;
-    const bool reject = d < params_.ctrl_ext_d_max && qual < bar;
+    const bool reject = ctrl_ext_ < static_cast<int>(q0.size()) &&
+        d < params_.ctrl_ext_d_max && qual < q0[ctrl_ext_] - drop;
     if ((reject || params_.ctrl_rebuild_lock) && ctrl_ext_ == 0 &&
         rb_.n < params_.ctrl_ext_rebuilds) {
         if (rb_.n++ == 0) rb_.rejected = leader;
         ctrl_trip("rebuild", CTRL_RULE_REBUILD);
         return;
     }
-    if (reject && ctrl_ext_ < params_.ctrl_ext_max && params_.ctrl_ext_sims > 0) {
+    if (reject && params_.ctrl_ext_sims > 0) {
         if (ctrl_ext_++ == 0) ctrl_rejected_ = leader;
         ctrl_sum_.rejections.push_back({leader, ctrl_sum_.stab, qual, q, d});
         ctrl_streak_ = 0;

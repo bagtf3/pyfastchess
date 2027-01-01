@@ -34,7 +34,7 @@ CTRL = dict(c_puct=2.0, sims_max=1000, dirichlet_eps=0.0, fpu_reduction=0.2,
             ctrl_enable=True, ctrl_record=True, ctrl_s_thresh=1.01,
             ctrl_ext_sims=0)
 # every lock is extended (any D, any quality)
-EXTEND_ALWAYS = dict(ctrl_ext_sims=500, ctrl_ext_d_max=2.0, ctrl_ext_q0=2.0, ctrl_ext_slope=0.0)
+EXTEND_ALWAYS = dict(ctrl_ext_sims=500, ctrl_ext_d_max=2.0, ctrl_ext_slope=0.0)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -167,25 +167,35 @@ def test_check_in_at_sims_max_is_a_lock_decision():
     assert tree.root().N == 300 and tree.es_stop_reason == "lock"
 
 
-def test_extensions_stop_at_ctrl_ext_max():
+def test_extensions_stop_at_the_end_of_ctrl_ext_q0():
     for fen in (MID_FEN, START_FEN):
         for n in (1, 2, 3):
-            tree, p = search(fen, sims_max=600, ctrl_ext_max=n, **EXTEND_ALWAYS)
+            tree, p = search(fen, sims_max=600, ctrl_ext_q0=[2.0] * n, **EXTEND_ALWAYS)
             assert rules(tree).count("extend") == n
             assert tree.get_ctrl_summary()["ext"] == n
             assert tree.get_params("sims_max")["sims_max"] >= p["sims_max"] + n * 500
             assert tree.es_stop_reason == "lock"
 
 
-def test_ctrl_ext_max_zero_never_extends():
-    tree, _ = search(sims_max=600, ctrl_ext_max=0, **EXTEND_ALWAYS)
+def test_empty_ctrl_ext_q0_never_extends():
+    tree, _ = search(sims_max=600, ctrl_ext_q0=[], **EXTEND_ALWAYS)
     assert tree.es_stop_reason == "lock" and "extend" not in rules(tree)
     assert tree.get_ctrl_summary()["ext"] == 0
     assert tree.get_ctrl_summary()["rb"] == 0
 
 
+def test_each_extension_reads_its_own_ctrl_ext_q0_entry():
+    # quality is in [0, 1]: a 2.0 entry rejects every lock, a -1.0 entry none
+    for q0, extends in (([2.0, -1.0, 2.0], 1), ([2.0, 2.0, -1.0], 2),
+                        ([-1.0, 2.0, 2.0], 0)):
+        tree, _ = search(sims_max=600, ctrl_ext_q0=q0, **EXTEND_ALWAYS)
+        assert rules(tree).count("extend") == extends, q0
+        assert tree.get_ctrl_summary()["ext"] == extends, q0
+        assert tree.es_stop_reason == "lock"
+
+
 def test_rebuild_starts_over_then_extends():
-    tree, p = search(sims_max=600, ctrl_ext_max=1, ctrl_ext_rebuilds=1, **EXTEND_ALWAYS)
+    tree, p = search(sims_max=600, ctrl_ext_q0=[2.0], ctrl_ext_rebuilds=1, **EXTEND_ALWAYS)
     assert tree.es_stop_reason == "rebuild" and rules(tree)[-1] == "rebuild"
     first_n = tree.root().N
     leader = tree.best()[0]
@@ -207,7 +217,7 @@ def test_rebuild_starts_over_then_extends():
 
 def test_rebuild_at_deadline():
     tree, p = search(sims_max=2000, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=300,
-                     ctrl_ext_q0=-1.0)
+                     ctrl_ext_q0=[-1.0])
     assert tree.es_stop_reason == "rebuild" and tree.root().N == 300
     leader = tree.best()[0]
     tree.rebuild_root()
@@ -220,10 +230,10 @@ def test_rebuild_at_deadline():
 def test_rebuild_at_lock():
     # no rejections and no deadline: only an accepted lock can rebuild
     tree, p = search(sims_max=300, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=0,
-                     ctrl_ext_q0=-1.0)
+                     ctrl_ext_q0=[-1.0])
     assert tree.es_stop_reason == "lock" and tree.get_ctrl_summary()["rb"] == 0
     tree, p = search(sims_max=300, ctrl_ext_rebuilds=1, ctrl_rebuild_deadline=0,
-                     ctrl_ext_q0=-1.0, ctrl_rebuild_lock=True)
+                     ctrl_ext_q0=[-1.0], ctrl_rebuild_lock=True)
     assert tree.es_stop_reason == "rebuild" and tree.root().N == 300
     leader = tree.best()[0]
     tree.rebuild_root()
